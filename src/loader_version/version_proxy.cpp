@@ -60,8 +60,11 @@ DWORD WINAPI LoadBridgeThread(LPVOID moduleParam)
         exeName = (exeSlash != std::wstring::npos) ? exePath.substr(exeSlash + 1) : exePath;
     }
 
-    const wchar_t* bridgeDll = (_wcsicmp(exeName.c_str(), L"re2.exe") == 0) ? L"re2_fsr2_bridge.dll"
-                                                                             : L"re4_fsr2_bridge.dll";
+    const wchar_t* bridgeDll = L"re4_fsr2_bridge.dll";
+    if (_wcsicmp(exeName.c_str(), L"re2.exe") == 0)
+        bridgeDll = L"re2_fsr2_bridge.dll";
+    else if (_wcsicmp(exeName.c_str(), L"re3.exe") == 0)
+        bridgeDll = L"re3_fsr2_bridge.dll";
     const std::wstring bridgePath = dir + bridgeDll;
     LoadLibraryW(bridgePath.c_str());
     return 0;

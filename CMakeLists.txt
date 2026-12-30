@@ -73,22 +73,43 @@ set_target_properties(re4_fsr2_bridge PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
-# 2b. re2_fsr2_bridge.dll — Core RE2 Remake bridge + REFramework C++ plugin
+# 2b. re2_fsr2_bridge.dll — RE2 Remake bridge (shared RE Engine DX12 core)
 # ---------------------------------------------------------------------------
 add_library(re2_fsr2_bridge SHARED
     src/bridge/log.cpp
     src/bridge/re4_engine.cpp
-    src/bridge/re2_mv_convert.cpp
-    src/bridge/re2_engine.cpp
+    src/bridge/mv_convert.cpp
+    src/bridge/re_dx12_engine.cpp
     src/bridge/fsr2_client.cpp
     src/bridge/d3d12_bridge.cpp
-    src/bridge/re2_dllmain.cpp
+    src/bridge/re_dx12_dllmain.cpp
 )
 target_include_directories(re2_fsr2_bridge PRIVATE include src/bridge)
+target_compile_definitions(re2_fsr2_bridge PRIVATE RE_BRIDGE_GAME_RE2)
 target_link_libraries(re2_fsr2_bridge PRIVATE detours d3d12 dxgi)
 target_compile_options(re2_fsr2_bridge PRIVATE /W4 /EHa)
 set_target_properties(re2_fsr2_bridge PROPERTIES
     OUTPUT_NAME "re2_fsr2_bridge"
+)
+
+# ---------------------------------------------------------------------------
+# 2c. re3_fsr2_bridge.dll — RE3 Remake bridge (shared RE Engine DX12 core)
+# ---------------------------------------------------------------------------
+add_library(re3_fsr2_bridge SHARED
+    src/bridge/log.cpp
+    src/bridge/re4_engine.cpp
+    src/bridge/mv_convert.cpp
+    src/bridge/re_dx12_engine.cpp
+    src/bridge/fsr2_client.cpp
+    src/bridge/d3d12_bridge.cpp
+    src/bridge/re_dx12_dllmain.cpp
+)
+target_include_directories(re3_fsr2_bridge PRIVATE include src/bridge)
+target_compile_definitions(re3_fsr2_bridge PRIVATE RE_BRIDGE_GAME_RE3)
+target_link_libraries(re3_fsr2_bridge PRIVATE detours d3d12 dxgi)
+target_compile_options(re3_fsr2_bridge PRIVATE /W4 /EHa)
+set_target_properties(re3_fsr2_bridge PROPERTIES
+    OUTPUT_NAME "re3_fsr2_bridge"
 )
 
 # ---------------------------------------------------------------------------

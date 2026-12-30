@@ -1,4 +1,4 @@
-#include "re2_mv_convert.h"
+#include "mv_convert.h"
 
 #include "log.h"
 
@@ -8,15 +8,14 @@
 
 #include <mutex>
 
-namespace bridge::re2
+namespace bridge::mv
 {
 namespace
 {
 using Microsoft::WRL::ComPtr;
 
-// Tiny compute shader: reads RE2's R16G16B16A16_SNORM velocity (hardware unpacks SNORM -> [-1, 1]),
-// subtracts (prevProjJitterNDC - currProjJitterNDC) to cancel camera jitter in MV space,
-// and writes the clean unjittered .xy to an R16G16_FLOAT UAV.
+// Tiny compute shader: reads RE Engine's R16G16B16A16_SNORM velocity (hardware unpacks SNORM -> [-1, 1]),
+// subtracts camera jitter in NDC space so MVs are clean & unjittered, and writes .xy to R16G16_FLOAT.
 constexpr const char* kMvConvertHlsl = R"(
 cbuffer Params : register(b0)
 {
@@ -82,7 +81,7 @@ bool EnsurePipelineLocked(ID3D12Device* device)
 
     ComPtr<ID3DBlob> csBlob;
     ComPtr<ID3DBlob> errBlob;
-    HRESULT hr = pfnCompile(kMvConvertHlsl, strlen(kMvConvertHlsl), "re2_mv_convert.hlsl", nullptr, nullptr, "main",
+    HRESULT hr = pfnCompile(kMvConvertHlsl, strlen(kMvConvertHlsl), "re_mv_convert.hlsl", nullptr, nullptr, "main",
                             "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, &errBlob);
     if (FAILED(hr) || !csBlob)
     {
@@ -160,7 +159,7 @@ bool EnsurePipelineLocked(ID3D12Device* device)
         return false;
     }
 
-    BRIDGE_LOG_INFO("Initialized RE2 R16G16B16A16_SNORM -> R16G16_FLOAT MV converter compute pipeline");
+    BRIDGE_LOG_INFO("Initialized R16G16B16A16_SNORM -> R16G16_FLOAT MV converter compute pipeline");
     return true;
 }
 
@@ -252,10 +251,10 @@ ID3D12Resource* ConvertVelocityToR16G16Float(ID3D12Device* device, ID3D12Graphic
     }
 
     ID3D12DescriptorHeap* heaps[] = { g_srvUavHeap.Get() };
+    const float deltaConsts[2] { deltaJitterNdcX, deltaJitterNdcY };
     cmdList->SetDescriptorHeaps(1, heaps);
     cmdList->SetComputeRootSignature(g_rootSig.Get());
     cmdList->SetPipelineState(g_pso.Get());
-    const float deltaConsts[2] { deltaJitterNdcX, deltaJitterNdcY };
     cmdList->SetComputeRootDescriptorTable(0, g_srvUavHeap->GetGPUDescriptorHandleForHeapStart());
     cmdList->SetComputeRoot32BitConstants(1, 2, deltaConsts, 0);
     cmdList->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
@@ -287,4 +286,4 @@ void ShutdownMvConverter()
     g_dstHeight = 0;
     g_dstState = D3D12_RESOURCE_STATE_COMMON;
 }
-} // namespace bridge::re2
+} // namespace bridge::mv
