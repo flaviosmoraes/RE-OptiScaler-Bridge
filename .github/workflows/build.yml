@@ -2,7 +2,7 @@ name: Build Release x64
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feat/re2 ]
     tags: [ "v*" ]
   pull_request:
     branches: [ main ]
@@ -30,26 +30,39 @@ jobs:
       - name: Package Artifacts
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path "dist/standalone" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/reframework/reframework/plugins" -Force | Out-Null
+          New-Item -ItemType Directory -Path "dist/re4-standalone" -Force | Out-Null
+          New-Item -ItemType Directory -Path "dist/re4-reframework/reframework/plugins" -Force | Out-Null
+          New-Item -ItemType Directory -Path "dist/re2-standalone" -Force | Out-Null
+          New-Item -ItemType Directory -Path "dist/re2-reframework/reframework/plugins" -Force | Out-Null
 
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/standalone/"
-          Copy-Item "build/Release/re4_fsr2_bridge.dll" "dist/standalone/"
-          Copy-Item "build/Release/version.dll" "dist/standalone/"
+          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re4-standalone/"
+          Copy-Item "build/Release/re4_fsr2_bridge.dll" "dist/re4-standalone/"
+          Copy-Item "build/Release/version.dll" "dist/re4-standalone/"
 
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/reframework/"
-          Copy-Item "build/Release/re4_fsr2_bridge.dll" "dist/reframework/reframework/plugins/"
+          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re4-reframework/"
+          Copy-Item "build/Release/re4_fsr2_bridge.dll" "dist/re4-reframework/reframework/plugins/"
 
-          Compress-Archive -Path "dist/standalone/*" -DestinationPath "dist/RE4-FSR2-OptiScaler-Bridge-Standalone.zip" -Force
-          Compress-Archive -Path "dist/reframework/*" -DestinationPath "dist/RE4-FSR2-OptiScaler-Bridge-REFramework.zip" -Force
+          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re2-standalone/"
+          Copy-Item "build/Release/re2_fsr2_bridge.dll" "dist/re2-standalone/"
+          Copy-Item "build/Release/version.dll" "dist/re2-standalone/"
+
+          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re2-reframework/"
+          Copy-Item "build/Release/re2_fsr2_bridge.dll" "dist/re2-reframework/reframework/plugins/"
+
+          Compress-Archive -Path "dist/re4-standalone/*" -DestinationPath "dist/RE4-FSR2-OptiScaler-Bridge-Standalone.zip" -Force
+          Compress-Archive -Path "dist/re4-reframework/*" -DestinationPath "dist/RE4-FSR2-OptiScaler-Bridge-REFramework.zip" -Force
+          Compress-Archive -Path "dist/re2-standalone/*" -DestinationPath "dist/RE2-FSR2-OptiScaler-Bridge-Standalone.zip" -Force
+          Compress-Archive -Path "dist/re2-reframework/*" -DestinationPath "dist/RE2-FSR2-OptiScaler-Bridge-REFramework.zip" -Force
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: RE4-FSR2-OptiScaler-Bridge-x64
+          name: RE-FSR2-OptiScaler-Bridge-x64
           path: |
             dist/RE4-FSR2-OptiScaler-Bridge-Standalone.zip
             dist/RE4-FSR2-OptiScaler-Bridge-REFramework.zip
+            dist/RE2-FSR2-OptiScaler-Bridge-Standalone.zip
+            dist/RE2-FSR2-OptiScaler-Bridge-REFramework.zip
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -59,3 +72,5 @@ jobs:
           files: |
             dist/RE4-FSR2-OptiScaler-Bridge-Standalone.zip
             dist/RE4-FSR2-OptiScaler-Bridge-REFramework.zip
+            dist/RE2-FSR2-OptiScaler-Bridge-Standalone.zip
+            dist/RE2-FSR2-OptiScaler-Bridge-REFramework.zip
