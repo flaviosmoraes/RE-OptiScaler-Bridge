@@ -1,8 +1,8 @@
-# Resident Evil 2 Remake — Architecture & Technical Guide
+# Resident Evil 2 & Resident Evil 3 Remake — Architecture & Technical Guide
 
-Unlike **Resident Evil 4 Remake**, **Resident Evil 2 Remake** (DirectX 12 Next-Gen update) only ships with **AMD FSR 1.0** (a spatial, post-tonemapping upscaler) and **TAA** — it has no built-in FSR 2 or DLSS option in the graphics menu.
+Unlike **Resident Evil 4 Remake**, **Resident Evil 2 Remake** and **Resident Evil 3 Remake** (DirectX 12 Next-Gen updates) only ship with **AMD FSR 1.0** (a spatial, post-tonemapping upscaler) and **TAA** — neither has a built-in FSR 2 or DLSS option in the graphics menu.
 
-Despite that, the RE Engine DX12 binary still contains a **dormant pre-ToneMapping DLSS pipeline** that Capcom disabled before release (`IsDLSSSupported()` returns `false`). This document explains how `re2_fsr2_bridge.dll` activates that native Linear HDR path, converts RE2's internal buffers to match the official **AMD FidelityFX FSR 2** contract, and hands them off to **official, unmodified OptiScaler**.
+Despite that, both RE Engine DX12 binaries still contain a **dormant pre-ToneMapping DLSS pipeline** that Capcom disabled before release (`IsDLSSSupported()` returns `false`). This document explains how the shared `re_dx12` core (`re2_fsr2_bridge.dll` / `re3_fsr2_bridge.dll`) activates that native Linear HDR path, converts internal buffers to match the official **AMD FidelityFX FSR 2** contract, and hands them off to **official, unmodified OptiScaler**.
 
 ---
 
@@ -78,12 +78,12 @@ RE2 renders velocity into a `DXGI_FORMAT_R16G16B16A16_SNORM` target, which DLSS/
   - `motionVectorScale.x = +0.5 * renderWidth`
   - `motionVectorScale.y = -0.5 * renderHeight`
 
-### 3.2 GPU Motion Vector Conversion & Unjittering (`re2_mv_convert.cpp`)
-Inspection of RE2's `SceneInfo` builder revealed two critical facts:
+### 3.2 GPU Motion Vector Conversion & Unjittering (`mv_convert.cpp`)
+Inspection of the `SceneInfo` builder revealed two critical facts:
 1. RE Engine uses a **right-handed view space** (`proj[2][3] = -1.0`, so `clip.w = -z_view`), which means dividing by `w` flips the sign of projection jitter in NDC: `ndc.xy = ndc0.xy - proj._31/_32`.
-2. Before building `prevViewProjMat`, RE2 explicitly **zeroes** the previous frame's jitter (`prevProj31 = prevProj32 = 0`), while `viewProjInvMat` **includes** the current frame's jitter. As a result, `FillVelocityPS` outputs `(+currProj31, +currProj32)` on a static camera (no `prevProj` term).
+2. Before building `prevViewProjMat`, the engine explicitly **zeroes** the previous frame's jitter (`prevProj31 = prevProj32 = 0`), while `viewProjInvMat` **includes** the current frame's jitter. As a result, `FillVelocityPS` outputs `(+currProj31, +currProj32)` on a static camera (no `prevProj` term).
 
-Our lightweight 8x8 D3D12 compute shader (`re2_mv_convert.cpp`) runs right before `ffxFsr2ContextDispatch`:
+Our lightweight 8x8 D3D12 compute shader (`mv_convert.cpp`) runs right before `ffxFsr2ContextDispatch`:
 - Reads `R16G16B16A16_SNORM` (hardware unpacks SNORM to `[-1, 1]`).
 - Subtracts `(currProj31, currProj32)` via 32-bit root constants, yielding **100% unjittered motion vectors** (`(0, 0)` on a static camera).
 - Writes `.xy` to a cached `DXGI_FORMAT_R16G16_FLOAT` UAV, allowing us to pass `mvJittered = false` to OptiScaler — identical to RE4 Remake.
@@ -97,8 +97,19 @@ Our lightweight 8x8 D3D12 compute shader (`re2_mv_convert.cpp`) runs right befor
 
 ---
 
-## 4. OptiScaler Configuration Notes for RE2 Remake
+## 4. Shared `re_dx12` Core & RE3 Remake Profile (`re_dx12_engine.cpp`)
+
+Because RE2 Remake and RE3 Remake share the same RE Engine DX12 Next-Gen generation, both `re2_fsr2_bridge.dll` and `re3_fsr2_bridge.dll` compile from a single shared core (`src/bridge/re_dx12_engine.cpp`, `src/bridge/mv_convert.cpp`, `src/bridge/re_dx12_dllmain.cpp`) parameterized by a `GameProfile`:
+
+- **Identical across RE2 & RE3:** All 14 `RenderOutput` struct offsets (`0x140`..`0x17f0`), 7 of 8 AOB hook signatures, velocity format (`R16G16B16A16_SNORM`), `FillVelocityPS` math, right-handed Halton(2, 3) jitter, compute cache invalidation offsets, and ping-pong buffer fix.
+- **Game-specific fields in `GameProfile`:**
+  - `RenderDeviceDX12` compute root signature offset (`0x30cbd0` in RE2 vs `0x30cbe0` in RE3).
+  - Non-NVIDIA `VendorExtension` vtable RVAs (AMD / Intel fallback patch so non-NVIDIA GPUs also dispatch `opcode 0x1d`).
+
+---
+
+## 5. OptiScaler Configuration Notes for RE2 & RE3 Remake
 
 - **`OverlayMenu=true`**: Required for the modern ImGui overlay and Frame Generation support.
-- **`ManualInputPolling=true`** *(OptiScaler `v0.9.5-final` only)*: RE2 consumes keyboard input outside standard `WndProc`, so enabling `ManualInputPolling=true` in `[Hotfix]` allows the `Insert` key to open the OptiScaler menu. *(OptiScaler `v10 Nightly` uses a new input system where `Insert` works out of the box.)*
-- **DLSS Frame Generation (`OptiScaler v10 Nightly`)**: Requires running `OptiScaler/Streamlined_fetcher_windows.bat`, placing `nvngx_dlssg.dll` next to `re2.exe`, and selecting `FGInput=upscaler`, `FGOutput=dlssg`, `FGNvngxReplacement=None`.
+- **`ManualInputPolling=true`** *(OptiScaler `v0.9.5-final` only)*: Both games consume keyboard input outside standard `WndProc`, so enabling `ManualInputPolling=true` in `[Hotfix]` allows the `Insert` key to open the OptiScaler menu. *(OptiScaler `v10 Nightly` uses a new input system where `Insert` works out of the box.)*
+- **DLSS Frame Generation (`OptiScaler v10 Nightly`)**: Requires running `OptiScaler/Streamlined_fetcher_windows.bat`, placing `nvngx_dlssg.dll` next to `re2.exe` / `re3.exe`, and selecting `FGInput=upscaler`, `FGOutput=dlssg`, `FGNvngxReplacement=None`.
