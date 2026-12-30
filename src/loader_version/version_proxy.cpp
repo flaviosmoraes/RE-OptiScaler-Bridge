@@ -50,7 +50,19 @@ DWORD WINAPI LoadBridgeThread(LPVOID moduleParam)
     if (slash != std::wstring::npos)
         dir.resize(slash + 1);
 
-    const std::wstring bridgePath = dir + L"re4_fsr2_bridge.dll";
+    wchar_t exeBuf[MAX_PATH] {};
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    std::wstring exeName;
+    if (exeLen > 0 && exeLen < MAX_PATH)
+    {
+        std::wstring exePath(exeBuf, exeLen);
+        const size_t exeSlash = exePath.find_last_of(L"\\/");
+        exeName = (exeSlash != std::wstring::npos) ? exePath.substr(exeSlash + 1) : exePath;
+    }
+
+    const wchar_t* bridgeDll = (_wcsicmp(exeName.c_str(), L"re2.exe") == 0) ? L"re2_fsr2_bridge.dll"
+                                                                             : L"re4_fsr2_bridge.dll";
+    const std::wstring bridgePath = dir + bridgeDll;
     LoadLibraryW(bridgePath.c_str());
     return 0;
 }
