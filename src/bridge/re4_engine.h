@@ -24,6 +24,12 @@ struct NativeFrameSnapshot
     float tanHalfFov = 0.57735027f;
     float deltaTimeSeconds = 0.0166667f;
     float sharpness = 0.0f;
+    float cameraNear = 0.1f;
+    float cameraFar = 1000.0f;
+    float motionScaleX = 0.0f;
+    float motionScaleY = 0.0f;
+    bool hdr = true;
+    bool mvJittered = false;
     bool reset = false;
 };
 

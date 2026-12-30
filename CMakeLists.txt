@@ -73,6 +73,25 @@ set_target_properties(re4_fsr2_bridge PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
+# 2b. re2_fsr2_bridge.dll — Core RE2 Remake bridge + REFramework C++ plugin
+# ---------------------------------------------------------------------------
+add_library(re2_fsr2_bridge SHARED
+    src/bridge/log.cpp
+    src/bridge/re4_engine.cpp
+    src/bridge/re2_mv_convert.cpp
+    src/bridge/re2_engine.cpp
+    src/bridge/fsr2_client.cpp
+    src/bridge/d3d12_bridge.cpp
+    src/bridge/re2_dllmain.cpp
+)
+target_include_directories(re2_fsr2_bridge PRIVATE include src/bridge)
+target_link_libraries(re2_fsr2_bridge PRIVATE detours d3d12 dxgi)
+target_compile_options(re2_fsr2_bridge PRIVATE /W4 /EHa)
+set_target_properties(re2_fsr2_bridge PROPERTIES
+    OUTPUT_NAME "re2_fsr2_bridge"
+)
+
+# ---------------------------------------------------------------------------
 # 3. version.dll — Optional standalone loader (when REFramework is not used)
 # ---------------------------------------------------------------------------
 add_library(version_loader SHARED

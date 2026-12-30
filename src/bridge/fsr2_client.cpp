@@ -65,7 +65,8 @@ bool EnsureShimLoadedLocked()
 
     if (g_shimModule == nullptr)
     {
-        BRIDGE_LOG_ERROR("Failed to load ffx_fsr2_api_x64.dll (err=%lu). Place it next to re4.exe!", GetLastError());
+        BRIDGE_LOG_ERROR("Failed to load ffx_fsr2_api_x64.dll (err=%lu). Place it next to the game executable!",
+                         GetLastError());
         return false;
     }
 
@@ -126,7 +127,13 @@ ffx_abi::FfxSurfaceFormat DxgiToFfxFormat(DXGI_FORMAT fmt)
     case DXGI_FORMAT_R8G8_UNORM:
         return ffx_abi::FFX_SURFACE_FORMAT_R8G8_UNORM;
     case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
         return ffx_abi::FFX_SURFACE_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return ffx_abi::FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
     default:
         return ffx_abi::FFX_SURFACE_FORMAT_UNKNOWN;
     }
@@ -169,8 +176,11 @@ bool EnsureContextLocked(ID3D12Device* device, const bridge::re4::NativeFrameSna
     }
 
     ffx_abi::FfxFsr2ContextDescription desc {};
-    desc.flags = ffx_abi::FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE | ffx_abi::FFX_FSR2_ENABLE_DEPTH_INVERTED |
-                 ffx_abi::FFX_FSR2_ENABLE_AUTO_EXPOSURE;
+    desc.flags = ffx_abi::FFX_FSR2_ENABLE_DEPTH_INVERTED | ffx_abi::FFX_FSR2_ENABLE_AUTO_EXPOSURE;
+    if (snap.hdr)
+        desc.flags |= ffx_abi::FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE;
+    if (snap.mvJittered)
+        desc.flags |= ffx_abi::FFX_FSR2_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
     desc.maxRenderSize = { snap.renderWidth, snap.renderHeight };
     desc.displaySize = { snap.displayWidth, snap.displayHeight };
     desc.device = device;
@@ -213,16 +223,17 @@ bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, cons
     dd.output = MakeFfxResource(snap.output.Get(), L"RE4_Output", ffx_abi::FFX_RESOURCE_STATE_UNORDERED_ACCESS);
 
     dd.jitterOffset = { snap.jitterX, snap.jitterY };
-    // RE4's UpscalingVelocityTranslateFSR2 outputs unjittered UV-space motion vectors.
-    dd.motionVectorScale = { static_cast<float>(snap.renderWidth), static_cast<float>(snap.renderHeight) };
+    const float mvScaleX = (snap.motionScaleX != 0.0f) ? snap.motionScaleX : static_cast<float>(snap.renderWidth);
+    const float mvScaleY = (snap.motionScaleY != 0.0f) ? snap.motionScaleY : static_cast<float>(snap.renderHeight);
+    dd.motionVectorScale = { mvScaleX, mvScaleY };
     dd.renderSize = { snap.renderWidth, snap.renderHeight };
     dd.enableSharpening = false;
     dd.sharpness = 0.0f;
     dd.frameTimeDelta = snap.deltaTimeSeconds * 1000.0f;
     dd.preExposure = 1.0f;
     dd.reset = g_forceReset || snap.reset;
-    dd.cameraNear = 0.1f;
-    dd.cameraFar = 1000.0f;
+    dd.cameraNear = snap.cameraNear;
+    dd.cameraFar = snap.cameraFar;
     dd.cameraFovAngleVertical = 2.0f * std::atan(snap.tanHalfFov);
 
     const auto rc = g_pfnDispatch(&g_context, &dd);

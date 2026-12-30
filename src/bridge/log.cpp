@@ -28,37 +28,46 @@ std::wstring GetExeDirectory()
     return path;
 }
 
-bool ShouldEnableLogging(const std::wstring& exeDir)
+bool ShouldEnableLogging(const std::wstring& exeDir, const std::wstring& prefix)
 {
-    // Opt-in logging: set env var RE4_FSR2_BRIDGE_LOG=1 or create an empty
-    // `re4_fsr2_bridge_log_enable.txt` file next to re4.exe.
+    std::wstring upperPrefix = prefix;
+    for (auto& ch : upperPrefix)
+    {
+        if (ch >= L'a' && ch <= L'z')
+            ch = static_cast<wchar_t>(ch - L'a' + L'A');
+    }
+
+    // Opt-in logging: set env var <PREFIX>_FSR2_BRIDGE_LOG=1 or create an empty
+    // `<prefix>_fsr2_bridge_log_enable.txt` file next to the game executable.
+    const std::wstring envName = upperPrefix + L"_FSR2_BRIDGE_LOG";
     wchar_t envBuf[8] {};
-    if (GetEnvironmentVariableW(L"RE4_FSR2_BRIDGE_LOG", envBuf, 8) > 0 && envBuf[0] == L'1')
+    if (GetEnvironmentVariableW(envName.c_str(), envBuf, 8) > 0 && envBuf[0] == L'1')
         return true;
 
-    const std::wstring flagTxt = exeDir + L"re4_fsr2_bridge_log_enable.txt";
-    const std::wstring flagDoubleTxt = exeDir + L"re4_fsr2_bridge_log_enable.txt.txt";
+    const std::wstring flagTxt = exeDir + prefix + L"_fsr2_bridge_log_enable.txt";
+    const std::wstring flagDoubleTxt = exeDir + prefix + L"_fsr2_bridge_log_enable.txt.txt";
     return GetFileAttributesW(flagTxt.c_str()) != INVALID_FILE_ATTRIBUTES ||
            GetFileAttributesW(flagDoubleTxt.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 } // namespace
 
-void Init()
+void Init(const wchar_t* prefix)
 {
     std::lock_guard lock(g_logMutex);
     if (g_logFile != nullptr)
         return;
 
+    const std::wstring pfx = (prefix != nullptr && prefix[0] != L'\0') ? prefix : L"re4";
     const std::wstring exeDir = GetExeDirectory();
-    if (!ShouldEnableLogging(exeDir))
+    if (!ShouldEnableLogging(exeDir, pfx))
         return;
 
-    const std::wstring logPath = exeDir + L"re4_fsr2_bridge.log";
+    const std::wstring logPath = exeDir + pfx + L"_fsr2_bridge.log";
     _wfopen_s(&g_logFile, logPath.c_str(), L"w");
     if (g_logFile != nullptr)
     {
         g_enabled.store(true, std::memory_order_release);
-        std::fprintf(g_logFile, "=== RE4 FSR2 -> OptiScaler Bridge Log ===\n");
+        std::fprintf(g_logFile, "=== %ls FSR2 -> OptiScaler Bridge Log ===\n", pfx.c_str());
         std::fflush(g_logFile);
     }
 }
