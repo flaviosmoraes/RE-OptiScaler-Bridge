@@ -98,6 +98,7 @@ For full technical walkthroughs, see:
 - [RE4 Architecture & How It Works](docs/ARCHITECTURE.md)
 - [RE4 Engine Internals Reference](docs/RE4_INTERNALS.md)
 - [RE2 & RE3 Remake Architecture & Technical Guide](docs/RE2_ARCHITECTURE.md)
+- [RE2 & RE3 Engine Internals Reference](docs/RE2_RE3_INTERNALS.md)
 
 </details>
 
