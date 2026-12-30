@@ -65,7 +65,8 @@ bool EnsureShimLoadedLocked()
 
     if (g_shimModule == nullptr)
     {
-        BRIDGE_LOG_ERROR("Failed to load ffx_fsr2_api_x64.dll (err=%lu). Place it next to re4.exe!", GetLastError());
+        BRIDGE_LOG_ERROR("Failed to load ffx_fsr2_api_x64.dll (err=%lu). Place it next to the game executable!",
+                         GetLastError());
         return false;
     }
 
@@ -178,6 +179,8 @@ bool EnsureContextLocked(ID3D12Device* device, const bridge::re4::NativeFrameSna
     desc.flags = ffx_abi::FFX_FSR2_ENABLE_DEPTH_INVERTED | ffx_abi::FFX_FSR2_ENABLE_AUTO_EXPOSURE;
     if (snap.hdr)
         desc.flags |= ffx_abi::FFX_FSR2_ENABLE_HIGH_DYNAMIC_RANGE;
+    if (snap.mvJittered)
+        desc.flags |= ffx_abi::FFX_FSR2_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
     desc.maxRenderSize = { snap.renderWidth, snap.renderHeight };
     desc.displaySize = { snap.displayWidth, snap.displayHeight };
     desc.device = device;

@@ -1,6 +1,7 @@
 #include "fsr2_client.h"
 #include "log.h"
 #include "re2_engine.h"
+#include "re2_mv_convert.h"
 #include "reframework_abi.h"
 
 #include <windows.h>
@@ -85,7 +86,10 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     else if (reason == DLL_PROCESS_DETACH)
     {
         if (reserved == nullptr)
+        {
             bridge::fsr2::Shutdown();
+            bridge::re2::ShutdownMvConverter();
+        }
         bridge::log::Shutdown();
     }
     return TRUE;

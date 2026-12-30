@@ -78,6 +78,7 @@ set_target_properties(re4_fsr2_bridge PROPERTIES
 add_library(re2_fsr2_bridge SHARED
     src/bridge/log.cpp
     src/bridge/re4_engine.cpp
+    src/bridge/re2_mv_convert.cpp
     src/bridge/re2_engine.cpp
     src/bridge/fsr2_client.cpp
     src/bridge/d3d12_bridge.cpp

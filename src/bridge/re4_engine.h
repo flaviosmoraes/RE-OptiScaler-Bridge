@@ -29,6 +29,7 @@ struct NativeFrameSnapshot
     float motionScaleX = 0.0f;
     float motionScaleY = 0.0f;
     bool hdr = true;
+    bool mvJittered = false;
     bool reset = false;
 };
 

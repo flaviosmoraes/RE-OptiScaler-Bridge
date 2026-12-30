@@ -2,6 +2,7 @@
 
 #include "fsr2_client.h"
 #include "log.h"
+#include "re2_mv_convert.h"
 #include "re4_engine.h"
 
 #include <d3d12.h>
@@ -64,10 +65,13 @@ struct FrameMeta
     UINT displayHeight = 0;
     float jitterX = 0.0f;
     float jitterY = 0.0f;
+    float deltaJitterNdcX = 0.0f;
+    float deltaJitterNdcY = 0.0f;
     float tanHalfFov = 0.57735027f;
     float cameraNear = 0.1f;
     float cameraFar = 1000.0f;
     float deltaTimeSeconds = 0.0166667f;
+    bool hdr = true;
     bool reset = false;
 };
 
@@ -76,6 +80,7 @@ std::array<FrameMeta, kRingSize> g_metaRing {};
 std::atomic<uint32_t> g_nextToken { 1 };
 std::atomic<bool> g_hooksActive { false };
 std::atomic<bool> g_optiScalerFailed { false };
+std::atomic<bool> g_upscalerActive { false };
 
 LARGE_INTEGER g_lastFrameQpc {};
 double g_secondsPerTick = 0.0;
@@ -84,10 +89,24 @@ using UpscalePassFn = uint8_t(__fastcall*)(uintptr_t param1, uintptr_t renderCtx
                                            uint32_t pingPongIdx);
 using QueueDlssCmdFn = void(__fastcall*)(uintptr_t renderCtx, uint32_t subCmd, const DlssEvalCmdInput* cmd);
 using VendorExtDispatchFn = void(__fastcall*)(void* self, int cmd, void* data, int dataSize, void* outResult);
+using TaaPassFn = uint32_t*(__fastcall*)(uintptr_t toneMapImpl, uint32_t* outFence, uintptr_t renderCtx,
+                                         uint32_t* pingPongIdx);
+using GetJitterScaleFn = float(__fastcall*)(uintptr_t toneMapComponent);
+using SetDlssModeFn = void(__fastcall*)(uintptr_t renderOutput, uint8_t isUseDlss, uint8_t isBeforePost);
+using ExecuteDlssPassFn = void(__fastcall*)(uintptr_t renderOutput, uintptr_t renderCtx);
+using BindComputePipelineFn = uint8_t(__fastcall*)(uintptr_t device, uintptr_t stateCache, void* cmdList,
+                                                   uintptr_t shaderObj);
 
 UpscalePassFn g_originalUpscalePass = nullptr;
 QueueDlssCmdFn g_queueDlssCmd = nullptr;
 VendorExtDispatchFn g_originalNvVendorDispatch = nullptr;
+TaaPassFn g_originalTaaPass = nullptr;
+GetJitterScaleFn g_originalGetJitterScale = nullptr;
+SetDlssModeFn g_originalSetDlssMode = nullptr;
+ExecuteDlssPassFn g_originalExecuteDlssPass = nullptr;
+BindComputePipelineFn g_originalBindComputePipeline = nullptr;
+
+thread_local bool g_dirtyComputeState = false;
 
 void* ScanExecSectionUnique(const int* pattern, size_t patternLen, const char* label)
 {
@@ -150,27 +169,41 @@ void HandleEvaluateUpscaler(const DlssEvalParams* params)
     const D3D12_RESOURCE_DESC depthDesc = params->depth->GetDesc();
     const D3D12_RESOURCE_DESC velDesc = params->velocity->GetDesc();
 
-    static std::atomic_flag loggedDescs {};
-    if (!loggedDescs.test_and_set())
+    ID3D12Resource* mvRes = ConvertVelocityToR16G16Float(device.Get(), params->cmdList, params->velocity,
+                                                         meta.deltaJitterNdcX, meta.deltaJitterNdcY);
+    if (mvRes == nullptr)
+        mvRes = params->velocity;
+
+    static std::atomic<uint32_t> loggedFrames { 0 };
+    const uint32_t frameLogIdx = loggedFrames.fetch_add(1, std::memory_order_relaxed);
+    if (frameLogIdx == 0)
     {
+        const D3D12_RESOURCE_DESC mvDesc = mvRes->GetDesc();
         BRIDGE_LOG_INFO("RE2 case 0x1d resources: Color=%llux%u(fmt=%d) Output=%llux%u(fmt=%d) "
-                        "Depth=%llux%u(fmt=%d) Vel=%llux%u(fmt=%d)",
+                        "Depth=%llux%u(fmt=%d) RawVel=%llux%u(fmt=%d) ConvVel=%llux%u(fmt=%d)",
                         static_cast<unsigned long long>(colorDesc.Width), colorDesc.Height,
                         static_cast<int>(colorDesc.Format), static_cast<unsigned long long>(outputDesc.Width),
                         outputDesc.Height, static_cast<int>(outputDesc.Format),
                         static_cast<unsigned long long>(depthDesc.Width), depthDesc.Height,
                         static_cast<int>(depthDesc.Format), static_cast<unsigned long long>(velDesc.Width),
-                        velDesc.Height, static_cast<int>(velDesc.Format));
-        BRIDGE_LOG_INFO("RE2 meta: render=%ux%u display=%ux%u jitter=(%.4f,%.4f) tanHalfFov=%.4f near=%.4f far=%.1f",
-                        meta.renderWidth, meta.renderHeight, meta.displayWidth, meta.displayHeight, meta.jitterX,
-                        meta.jitterY, meta.tanHalfFov, meta.cameraNear, meta.cameraFar);
+                        velDesc.Height, static_cast<int>(velDesc.Format),
+                        static_cast<unsigned long long>(mvDesc.Width), mvDesc.Height,
+                        static_cast<int>(mvDesc.Format));
+    }
+    if (frameLogIdx < 8)
+    {
+        BRIDGE_LOG_INFO("RE2 frame %u: render=%ux%u display=%ux%u jitter=(%.4f,%.4f) dJitterNdc=(%.6f,%.6f) "
+                        "tanHalfFov=%.4f near=%.4f far=%.1f",
+                        frameLogIdx, meta.renderWidth, meta.renderHeight, meta.displayWidth, meta.displayHeight,
+                        meta.jitterX, meta.jitterY, meta.deltaJitterNdcX, meta.deltaJitterNdcY, meta.tanHalfFov,
+                        meta.cameraNear, meta.cameraFar);
     }
 
     bridge::re4::NativeFrameSnapshot snap {};
     snap.color = params->color;
     snap.output = params->output;
     snap.depth = params->depth;
-    snap.motion = params->velocity;
+    snap.motion = mvRes;
     snap.renderWidth = (meta.renderWidth > 0) ? meta.renderWidth : params->renderWidth;
     snap.renderHeight = (meta.renderHeight > 0) ? meta.renderHeight : params->renderHeight;
     snap.displayWidth = (meta.displayWidth > 0) ? meta.displayWidth : static_cast<UINT>(outputDesc.Width);
@@ -182,17 +215,34 @@ void HandleEvaluateUpscaler(const DlssEvalParams* params)
     snap.cameraFar = meta.cameraFar;
     snap.deltaTimeSeconds = meta.deltaTimeSeconds;
     snap.reset = meta.reset || (params->reset != 0);
-    // Detect HDR vs SDR automatically from color buffer format (R16G16B16A16_FLOAT / R11G11B10_FLOAT = HDR).
-    snap.hdr = (colorDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || colorDesc.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
-                colorDesc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT);
-    // RE Engine raw velocity is in UV space; scale to pixels.
-    snap.motionScaleX = -static_cast<float>(snap.renderWidth);
-    snap.motionScaleY = -static_cast<float>(snap.renderHeight);
+    snap.hdr = meta.hdr;
+    // Our compute shader already subtracts (prevProjJitterNDC - currProjJitterNDC) from RawVel,
+    // so ConvVel is 100% unjittered (matching RE4 native FSR 2). Keep mvJittered = false!
+    snap.mvJittered = false;
+    snap.motionScaleX = 0.5f * static_cast<float>(snap.renderWidth);
+    snap.motionScaleY = -0.5f * static_cast<float>(snap.renderHeight);
 
     if (!bridge::fsr2::Dispatch(device.Get(), params->cmdList, snap))
     {
         g_optiScalerFailed.store(true, std::memory_order_release);
     }
+    // Our MV compute pass + OptiScaler/DLSS overwrite the D3D12 ComputeRootSignature and
+    // PipelineState on params->cmdList, while RE2's case 0x1d only restores DescriptorHeaps.
+    // Force RE2's next compute dispatch (FUN_142a81e40) on this worker thread to re-bind them.
+    g_dirtyComputeState = true;
+}
+
+uint8_t __fastcall Hook_BindComputePipeline(uintptr_t device, uintptr_t stateCache, void* cmdList, uintptr_t shaderObj)
+{
+    if (g_dirtyComputeState && stateCache != 0)
+    {
+        g_dirtyComputeState = false;
+        *reinterpret_cast<uintptr_t*>(stateCache + 0x2b0) = 0;      // cached compute shader
+        *reinterpret_cast<uintptr_t*>(stateCache + 0x2c0) = 0;      // cached ComputeRootSignature
+        *reinterpret_cast<uintptr_t*>(stateCache + 0x2a8) = 0;      // cached PipelineState
+        *reinterpret_cast<uint64_t*>(stateCache + 0x138) = ~0ull;   // cached root constant (FUN_142a994d0)
+    }
+    return g_originalBindComputePipeline(device, stateCache, cmdList, shaderObj);
 }
 
 void __fastcall Hook_NvVendorExtDispatch(void* self, int cmd, void* data, int dataSize, void* outResult)
@@ -212,7 +262,8 @@ void __fastcall Hook_GenericVendorExtDispatch(void* /*self*/, int cmd, void* dat
         HandleEvaluateUpscaler(reinterpret_cast<const DlssEvalParams*>(data));
 }
 
-bool TryBuildDlssCommandSafe(uintptr_t param1, uint32_t pingPongIdx, DlssEvalCmdInput& outCmd, FrameMeta& outMeta)
+bool TryBuildDlssCommandSafe(uintptr_t param1, bool preTonemapHdr, uint32_t pingPongIdx, DlssEvalCmdInput& outCmd,
+                             FrameMeta& outMeta)
 {
     __try
     {
@@ -222,13 +273,13 @@ bool TryBuildDlssCommandSafe(uintptr_t param1, uint32_t pingPongIdx, DlssEvalCmd
         // Exact FSR 1.0 active check from FUN_14285b710 line 555.
         if (*reinterpret_cast<const int32_t*>(param1 + 0x17f0) == 0)
             return false;
-        if (*reinterpret_cast<const uintptr_t*>(param1 + 0x170) == 0)
+        if (!preTonemapHdr && *reinterpret_cast<const uintptr_t*>(param1 + 0x170) == 0)
             return false;
 
-        const float rw = *reinterpret_cast<const float*>(param1 + 0x1730) -
-                         *reinterpret_cast<const float*>(param1 + 0x1728);
-        const float rh = *reinterpret_cast<const float*>(param1 + 0x1734) -
-                         *reinterpret_cast<const float*>(param1 + 0x172c);
+        const float rw = *reinterpret_cast<const float*>(param1 + 0x1720) -
+                         *reinterpret_cast<const float*>(param1 + 0x1718);
+        const float rh = *reinterpret_cast<const float*>(param1 + 0x1724) -
+                         *reinterpret_cast<const float*>(param1 + 0x171c);
         const float dw = *reinterpret_cast<const float*>(param1 + 0x1740) -
                          *reinterpret_cast<const float*>(param1 + 0x1738);
         const float dh = *reinterpret_cast<const float*>(param1 + 0x1744) -
@@ -236,11 +287,24 @@ bool TryBuildDlssCommandSafe(uintptr_t param1, uint32_t pingPongIdx, DlssEvalCmd
         if (!(rw > 0.0f && rh > 0.0f && dw > 0.0f && dh > 0.0f))
             return false;
 
-        const uint64_t idx = pingPongIdx & 1u;
-        void* colorTex = *reinterpret_cast<void* const*>(param1 + 0x298 + idx * 8);
-        if (colorTex == nullptr)
+        void* colorTex = nullptr;
+        void* outputTex = nullptr;
+        if (preTonemapHdr)
+        {
+            // Capcom's dormant DLSS pre-ToneMapping Linear HDR path (FUN_142855a20 lines 157-163):
+            // Input  = param1 + 0x218 (render-res Linear HDR before ToneMapping/Bloom/FilmGrain)
+            // Output = param1 + 0x298 (display-res Linear HDR, fed into 1080p ToneMapping & Post-FX)
             colorTex = *reinterpret_cast<void* const*>(param1 + 0x218);
-        void* outputTex = *reinterpret_cast<void* const*>(param1 + 0x140);
+            outputTex = *reinterpret_cast<void* const*>(param1 + 0x298);
+        }
+        else
+        {
+            const uint64_t idx = pingPongIdx & 1u;
+            colorTex = *reinterpret_cast<void* const*>(param1 + 0x298 + idx * 8);
+            if (colorTex == nullptr)
+                colorTex = *reinterpret_cast<void* const*>(param1 + 0x218);
+            outputTex = *reinterpret_cast<void* const*>(param1 + 0x140);
+        }
         void* depthTex = *reinterpret_cast<void* const*>(param1 + 0x4e0);
         void* velocityTex = *reinterpret_cast<void* const*>(param1 + 0x488);
         void* exposureTex = *reinterpret_cast<void* const*>(param1 + 0x458);
@@ -250,13 +314,18 @@ bool TryBuildDlssCommandSafe(uintptr_t param1, uint32_t pingPongIdx, DlssEvalCmd
         if (colorTex == nullptr || outputTex == nullptr || depthTex == nullptr || velocityTex == nullptr)
             return false;
 
-        // Read SceneInfo at param1 + 0xf40 (verified from FUN_142a323d0).
-        const uintptr_t sceneInfo = param1 + 0xf40;
-        const float proj22 = *reinterpret_cast<const float*>(sceneInfo + 0xd4);
-        const float proj31 = *reinterpret_cast<const float*>(sceneInfo + 0xe0);
-        const float proj32 = *reinterpret_cast<const float*>(sceneInfo + 0xe4);
-        const float camNear = *reinterpret_cast<const float*>(sceneInfo + 0x1cc);
-        const float camFar = *reinterpret_cast<const float*>(sceneInfo + 0x1dc);
+        // Read jittered SceneInfo at param1 + 0x540 (main scene camera, verified from FUN_142855f00)
+        // and fallback to param1 + 0xf40 for near/far/fov if needed.
+        const uintptr_t jitterSceneInfo = param1 + 0x540;
+        const uintptr_t postSceneInfo = param1 + 0xf40;
+        const float proj22 = *reinterpret_cast<const float*>(jitterSceneInfo + 0xd4);
+        const float proj31 = *reinterpret_cast<const float*>(jitterSceneInfo + 0xe0);
+        const float proj32 = *reinterpret_cast<const float*>(jitterSceneInfo + 0xe4);
+        const float camNear = *reinterpret_cast<const float*>(postSceneInfo + 0x1cc);
+        const float camFar = *reinterpret_cast<const float*>(postSceneInfo + 0x1dc);
+
+        const float p31 = std::isfinite(proj31) ? proj31 : 0.0f;
+        const float p32 = std::isfinite(proj32) ? proj32 : 0.0f;
 
         outMeta.renderWidth = static_cast<UINT>(rw);
         outMeta.renderHeight = static_cast<UINT>(rh);
@@ -264,11 +333,23 @@ bool TryBuildDlssCommandSafe(uintptr_t param1, uint32_t pingPongIdx, DlssEvalCmd
         outMeta.displayHeight = static_cast<UINT>(dh);
         outMeta.tanHalfFov =
             (std::isfinite(proj22) && std::fabs(proj22) > 0.01f) ? (1.0f / std::fabs(proj22)) : 0.57735027f;
-        outMeta.jitterX = std::isfinite(proj31) ? (proj31 * rw * 0.5f) : 0.0f;
-        outMeta.jitterY = std::isfinite(proj32) ? (-proj32 * rh * 0.5f) : 0.0f;
+        // RE Engine uses right-handed view space (projElement[1].y = -1.0 -> clip.w = -z_view),
+        // so ndc.xy = ndc0.xy - proj._31/_32 => ndcShift = (-p31, -p32).
+        // Official AMD FSR 2 convention (which OptiScaler then converts to DLSS):
+        //   ndcShiftX = +2 * jitterOffset.x / W  =>  jitterOffset.x = +ndcShiftX * W * 0.5 = -p31 * W * 0.5
+        //   ndcShiftY = -2 * jitterOffset.y / H  =>  jitterOffset.y = -ndcShiftY * H * 0.5 = +p32 * H * 0.5
+        // Verified from FUN_14285e950 lines 293-326: prevViewProjMat is UNJITTERED while
+        // viewProjInvMat is JITTERED, so FillVelocityPS (prevNDC - currNDC) on static camera
+        // equals (+p31, +p32) -> subtract (+p31, +p32) on GPU to produce clean unjittered MVs.
+        outMeta.jitterX = -p31 * rw * 0.5f;
+        outMeta.jitterY = p32 * rh * 0.5f;
+        outMeta.deltaJitterNdcX = p31;
+        outMeta.deltaJitterNdcY = p32;
+
         outMeta.cameraNear = (std::isfinite(camNear) && camNear > 0.0001f && camNear < 100.0f) ? camNear : 0.1f;
         outMeta.cameraFar = (std::isfinite(camFar) && camFar > outMeta.cameraNear && camFar < 100000.0f) ? camFar
                                                                                                          : 1000.0f;
+        outMeta.hdr = preTonemapHdr;
         outMeta.reset = (*reinterpret_cast<const uint8_t*>(param1 + 0x485) != 0);
 
         outCmd = {};
@@ -288,45 +369,135 @@ bool TryBuildDlssCommandSafe(uintptr_t param1, uint32_t pingPongIdx, DlssEvalCmd
     }
 }
 
+uint32_t* __fastcall Hook_TaaPass(uintptr_t toneMapImpl, uint32_t* outFence, uintptr_t renderCtx,
+                                  uint32_t* pingPongIdx)
+{
+    // When our temporal upscaler bridge is active, skip RE2's native low-res TAA blur
+    // while keeping RE2's camera jitter + Auto-Exposure active.
+    if (g_upscalerActive.load(std::memory_order_acquire) && !g_optiScalerFailed.load(std::memory_order_acquire) &&
+        toneMapImpl != 0)
+    {
+        auto* taaMode = reinterpret_cast<int32_t*>(toneMapImpl + 0x21c);
+        const int32_t savedMode = *taaMode;
+        *taaMode = 5; // TemporalAA = Disabled (FUN_1429e28b0 line 101)
+        uint32_t* res = g_originalTaaPass(toneMapImpl, outFence, renderCtx, pingPongIdx);
+        *taaMode = savedMode;
+        return res;
+    }
+    return g_originalTaaPass(toneMapImpl, outFence, renderCtx, pingPongIdx);
+}
+
+float __fastcall Hook_GetJitterScale(uintptr_t toneMapComponent)
+{
+    // RE2's FUN_14285e950 applies: proj31 += jitterScale * (halton[-0.5..+0.5] / renderWidth).
+    // In DirectX NDC [-1..+1], 1 pixel = 2.0 / renderWidth, so RE2's default jitterScale=1.0
+    // only jitters [-0.25..+0.25] px (25% of pixel area), starving DLSS/FSR2/XeSS of subpixel samples.
+    // Returning 2.0f expands RE2's 16-phase Halton(2,3) jitter to the full [-0.5..+0.5] pixel range
+    // and keeps jitter active even if the player disables TAA in the menu.
+    if (g_upscalerActive.load(std::memory_order_acquire) && !g_optiScalerFailed.load(std::memory_order_acquire))
+        return 2.0f;
+    return g_originalGetJitterScale(toneMapComponent);
+}
+
+bool QueueBridgeUpscale(uintptr_t param1, uintptr_t renderCtx, bool preTonemapHdr, uint8_t earlyFlag,
+                        uint32_t pingPongIdx)
+{
+    DlssEvalCmdInput cmd {};
+    FrameMeta meta {};
+    if (!TryBuildDlssCommandSafe(param1, preTonemapHdr, pingPongIdx, cmd, meta))
+        return false;
+
+    g_upscalerActive.store(true, std::memory_order_release);
+    float dt = 0.0166667f;
+    LARGE_INTEGER now {};
+    if (g_secondsPerTick > 0.0 && QueryPerformanceCounter(&now))
+    {
+        if (g_lastFrameQpc.QuadPart != 0 && now.QuadPart > g_lastFrameQpc.QuadPart)
+        {
+            const double elapsed =
+                static_cast<double>(now.QuadPart - g_lastFrameQpc.QuadPart) * g_secondsPerTick;
+            dt = static_cast<float>(std::clamp(elapsed, 0.0001, 1.0));
+        }
+        g_lastFrameQpc = now;
+    }
+    meta.deltaTimeSeconds = dt;
+
+    const uint32_t token = g_nextToken.fetch_add(1, std::memory_order_relaxed);
+    meta.token = token;
+    cmd.token = token;
+    g_metaRing[token & (kRingSize - 1)] = meta;
+
+    static std::atomic_flag loggedHook {};
+    if (!loggedHook.test_and_set())
+    {
+        BRIDGE_LOG_INFO("Intercepted RE2 %s pass (early=%u, idx=%u): %ux%u -> %ux%u, queuing opcode 0x1d",
+                        preTonemapHdr ? "PRE-TONEMAP LINEAR HDR DLSS" : "POST-TONEMAP FSR 1.0",
+                        static_cast<unsigned>(earlyFlag), pingPongIdx, meta.renderWidth, meta.renderHeight,
+                        meta.displayWidth, meta.displayHeight);
+    }
+
+    g_queueDlssCmd(renderCtx, 2, &cmd);
+    return true;
+}
+
+void __fastcall Hook_SetDlssMode(uintptr_t renderOutput, uint8_t isUseDlss, uint8_t isBeforePost)
+{
+    if (!g_optiScalerFailed.load(std::memory_order_acquire) && renderOutput != 0 &&
+        *reinterpret_cast<const int32_t*>(renderOutput + 0x17f0) != 0)
+    {
+        // Enable Capcom's dormant pre-ToneMapping Linear HDR DLSS path:
+        // RE2 allocates display-res HDR post buffers (param1+0x298), disables native TAA,
+        // invokes FUN_142855a20 before ToneMapping, and runs all Post-FX + HUD at display res.
+        g_originalSetDlssMode(renderOutput, 1, 1);
+        return;
+    }
+    g_originalSetDlssMode(renderOutput, isUseDlss, isBeforePost);
+}
+
+void __fastcall Hook_ExecuteDlssPass(uintptr_t renderOutput, uintptr_t renderCtx)
+{
+    if (!g_optiScalerFailed.load(std::memory_order_acquire) && g_queueDlssCmd != nullptr && renderOutput != 0 &&
+        renderCtx != 0)
+    {
+        const bool beforePost = (*reinterpret_cast<const uint8_t*>(renderOutput + 0x469) != 0);
+        QueueBridgeUpscale(renderOutput, renderCtx, beforePost, beforePost ? 1u : 0u, 0u);
+        return;
+    }
+    g_originalExecuteDlssPass(renderOutput, renderCtx);
+}
+
 uint8_t __fastcall Hook_UpscalePass(uintptr_t param1, uintptr_t renderCtx, uint8_t earlyFlag, uint32_t pingPongIdx)
 {
+    // If Capcom's native pre-ToneMapping DLSS path is active (0x468=1, 0x469=1), let
+    // FUN_14285b710 run its original post-tonemap branch (lines 152-171), which copies
+    // the 1080p post-processed buffer to the display target (param1+0x140).
+    // BUG IN CAPCOM'S DORMANT CODE: line 169 hardcodes *(param1+0x298) (ping-pong slot 0)
+    // instead of *(param1+0x298 + (pingPongIdx & 1) * 8). When Motion Blur is off or on
+    // menus like Load Game, ToneMapping outputs to slot 1 (0x2a0) while slot 0 still holds
+    // raw pre-tonemapped Linear HDR -> blown-out brightness! Fix by temporarily pointing
+    // slot 0 to the active pingPongIdx slot during the copy.
+    if (param1 != 0 && *reinterpret_cast<const uint8_t*>(param1 + 0x468) != 0 &&
+        *reinterpret_cast<const uint8_t*>(param1 + 0x469) != 0)
+    {
+        auto* slot0 = reinterpret_cast<void**>(param1 + 0x298);
+        void* savedSlot0 = *slot0;
+        if ((pingPongIdx & 1u) != 0)
+        {
+            void* slot1 = *reinterpret_cast<void* const*>(param1 + 0x2a0);
+            if (slot1 != nullptr)
+                *slot0 = slot1;
+        }
+        const uint8_t res = g_originalUpscalePass(param1, renderCtx, earlyFlag, pingPongIdx);
+        *slot0 = savedSlot0;
+        return res;
+    }
+
     if (!g_optiScalerFailed.load(std::memory_order_acquire) && g_queueDlssCmd != nullptr && renderCtx != 0)
     {
-        DlssEvalCmdInput cmd {};
-        FrameMeta meta {};
-        if (TryBuildDlssCommandSafe(param1, pingPongIdx, cmd, meta))
-        {
-            float dt = 0.0166667f;
-            LARGE_INTEGER now {};
-            if (g_secondsPerTick > 0.0 && QueryPerformanceCounter(&now))
-            {
-                if (g_lastFrameQpc.QuadPart != 0 && now.QuadPart > g_lastFrameQpc.QuadPart)
-                {
-                    const double elapsed =
-                        static_cast<double>(now.QuadPart - g_lastFrameQpc.QuadPart) * g_secondsPerTick;
-                    dt = static_cast<float>(std::clamp(elapsed, 0.0001, 1.0));
-                }
-                g_lastFrameQpc = now;
-            }
-            meta.deltaTimeSeconds = dt;
-
-            const uint32_t token = g_nextToken.fetch_add(1, std::memory_order_relaxed);
-            meta.token = token;
-            cmd.token = token;
-            g_metaRing[token & (kRingSize - 1)] = meta;
-
-            static std::atomic_flag loggedHook {};
-            if (!loggedHook.test_and_set())
-            {
-                BRIDGE_LOG_INFO("Intercepted RE2 FSR 1.0 pass (early=%u, idx=%u): %ux%u -> %ux%u, queuing opcode 0x1d",
-                                static_cast<unsigned>(earlyFlag), pingPongIdx, meta.renderWidth, meta.renderHeight,
-                                meta.displayWidth, meta.displayHeight);
-            }
-
-            g_queueDlssCmd(renderCtx, 2, &cmd);
+        if (QueueBridgeUpscale(param1, renderCtx, false, earlyFlag, pingPongIdx))
             return 1;
-        }
     }
+    g_upscalerActive.store(false, std::memory_order_release);
     return g_originalUpscalePass(param1, renderCtx, earlyFlag, pingPongIdx);
 }
 
@@ -374,9 +545,56 @@ bool InstallEngineHooks()
         0x83, 0xEA, 0x01, 0x74, 0x1B, 0x83, 0xFA, 0x01, 0x75, 0x57, 0x41, 0x83, 0xF9, 0x40, 0x75, 0x51,
     };
 
+    // 4. FUN_1429e28b0 — RE2 ToneMapping::TemporalAA pass (skipped when bridge is active to avoid double-AA blur)
+    constexpr std::array<int, 72> kTaaPassAob {
+        0x40, 0x55, 0x53, 0x41, 0x55, 0x41, 0x56, 0x48, 0x8D, 0xAC, 0x24, 0x68, 0xFF, 0xFF, 0xFF, 0x48,
+        0x81, 0xEC, 0x98, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x33, 0xC4,
+        0x48, 0x89, 0x45, 0x00, 0xC7, 0x02, 0xFE, 0xFF, 0xFF, 0xFF, 0x48, 0x8B, 0xDA, 0xF2, 0x0F, 0x10,
+        0x05, -1,   -1,   -1,   -1,   0x4D, 0x8B, 0xE8, 0xF2, 0x0F, 0x11, 0x42, 0x04, 0x4C, 0x8B, 0xF1,
+        0x8B, 0x05, -1,   -1,   -1,   -1,   0x89, 0x42,
+    };
+
+    // 5. FUN_1429e2340 — RE2 ToneMapping::getJitterScale (returns 1.0f -> [-0.25,+0.25] px; we return 2.0f -> full [-0.5,+0.5] px)
+    constexpr std::array<int, 46> kGetJitterScaleAob {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x41, 0x30, 0x48, 0x8B, 0xD9, 0x80, 0xB8, 0x62,
+        0x01, 0x00, 0x00, 0x00, 0x75, 0x49, 0x83, 0xB8, 0x1C, 0x02, 0x00, 0x00, 0x05, 0x74, 0x40, 0x48,
+        0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x8B, 0x88, 0xC8, 0x4A, 0x00, 0x00, 0xE8,
+    };
+
+    // 6. FUN_14285e4f0 — RE2 RenderOutput::setDlssMode(renderOutput, isUseDlss, isBeforePost)
+    constexpr std::array<int, 35> kSetDlssModeAob {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x81, 0x88, 0x00, 0x00,
+        0x00, 0x48, 0x8B, 0xD9, 0x88, 0x91, 0x68, 0x04, 0x00, 0x00, 0x44, 0x88, 0x81, 0x69, 0x04, 0x00,
+        0x00, 0x48, 0x8B,
+    };
+
+    // 7. FUN_142855a20 — RE2 RenderOutput::executeDlssPass (called pre-ToneMapping in Linear HDR!)
+    constexpr std::array<int, 34> kExecDlssPassAob {
+        0x40, 0x53, 0x55, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x83, 0xB9, 0x80, 0x17,
+        0x00, 0x00, 0x00, 0x48, 0x8B, 0xEA, 0x48, 0x8B, 0xF9, 0x0F, 0x85, 0x9D, 0x00, 0x00, 0x00, 0x48,
+        0x8B, 0x15,
+    };
+
+    // 8. FUN_142a81e40 — RE2 DX12 BindComputePipeline (invalidated after case 0x1d so ComputeRootSig/PSO re-bind)
+    constexpr std::array<int, 58> kBindComputeAob {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x41,
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x49, 0x8B, 0xF1, 0x4D, 0x8B, 0xF0, 0x48, 0x8B, 0xFA, 0x48, 0x8B,
+        0xD9, 0x4C, 0x39, 0x8A, 0xB0, 0x02, 0x00, 0x00, 0x74, 0x7E, 0x48, 0x8B, 0x81, 0xD0, 0xCB, 0x30,
+        0x00, 0x48, 0x39, 0x82, 0xC0, 0x02, 0x00, 0x00, 0x74, 0x22,
+    };
+
     void* upscaleTarget = ScanExecSectionUnique(kUpscaleAob.data(), kUpscaleAob.size(), "RE2_UpscalePass");
     void* queueDlssTarget = ScanExecSectionUnique(kQueueDlssAob.data(), kQueueDlssAob.size(), "RE2_QueueDlssCmd");
     void* nvVendorTarget = ScanExecSectionUnique(kNvVendorAob.data(), kNvVendorAob.size(), "RE2_NvVendorExtDispatch");
+    void* taaPassTarget = ScanExecSectionUnique(kTaaPassAob.data(), kTaaPassAob.size(), "RE2_TaaPass");
+    void* jitterScaleTarget =
+        ScanExecSectionUnique(kGetJitterScaleAob.data(), kGetJitterScaleAob.size(), "RE2_GetJitterScale");
+    void* setDlssModeTarget =
+        ScanExecSectionUnique(kSetDlssModeAob.data(), kSetDlssModeAob.size(), "RE2_SetDlssMode");
+    void* execDlssPassTarget =
+        ScanExecSectionUnique(kExecDlssPassAob.data(), kExecDlssPassAob.size(), "RE2_ExecDlssPass");
+    void* bindComputeTarget =
+        ScanExecSectionUnique(kBindComputeAob.data(), kBindComputeAob.size(), "RE2_BindComputePipeline");
 
     if (upscaleTarget == nullptr || queueDlssTarget == nullptr)
     {
@@ -391,16 +609,37 @@ bool InstallEngineHooks()
     g_originalUpscalePass = reinterpret_cast<UpscalePassFn>(upscaleTarget);
     g_queueDlssCmd = reinterpret_cast<QueueDlssCmdFn>(queueDlssTarget);
     g_originalNvVendorDispatch = reinterpret_cast<VendorExtDispatchFn>(nvVendorTarget);
+    g_originalTaaPass = reinterpret_cast<TaaPassFn>(taaPassTarget);
+    g_originalGetJitterScale = reinterpret_cast<GetJitterScaleFn>(jitterScaleTarget);
+    g_originalSetDlssMode = reinterpret_cast<SetDlssModeFn>(setDlssModeTarget);
+    g_originalExecuteDlssPass = reinterpret_cast<ExecuteDlssPassFn>(execDlssPassTarget);
+    g_originalBindComputePipeline = reinterpret_cast<BindComputePipelineFn>(bindComputeTarget);
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(reinterpret_cast<PVOID*>(&g_originalUpscalePass), Hook_UpscalePass);
     if (g_originalNvVendorDispatch != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&g_originalNvVendorDispatch), Hook_NvVendorExtDispatch);
+    if (g_originalTaaPass != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_originalTaaPass), Hook_TaaPass);
+    if (g_originalGetJitterScale != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_originalGetJitterScale), Hook_GetJitterScale);
+    if (g_originalSetDlssMode != nullptr && g_originalExecuteDlssPass != nullptr)
+    {
+        DetourAttach(reinterpret_cast<PVOID*>(&g_originalSetDlssMode), Hook_SetDlssMode);
+        DetourAttach(reinterpret_cast<PVOID*>(&g_originalExecuteDlssPass), Hook_ExecuteDlssPass);
+    }
+    if (g_originalBindComputePipeline != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_originalBindComputePipeline), Hook_BindComputePipeline);
     if (const auto err = DetourTransactionCommit(); err != NO_ERROR)
     {
         g_originalUpscalePass = nullptr;
         g_originalNvVendorDispatch = nullptr;
+        g_originalTaaPass = nullptr;
+        g_originalGetJitterScale = nullptr;
+        g_originalSetDlssMode = nullptr;
+        g_originalExecuteDlssPass = nullptr;
+        g_originalBindComputePipeline = nullptr;
         BRIDGE_LOG_ERROR("DetourTransactionCommit failed for RE2 hooks: %ld", err);
         return false;
     }
@@ -414,8 +653,10 @@ bool InstallEngineHooks()
     PatchVendorVtableSlot(imageBase, imageSize, 0x5A20120, "Intel");
 
     g_hooksActive.store(true, std::memory_order_release);
-    BRIDGE_LOG_INFO("Installed RE2 hooks: UpscalePass=%p, QueueDlssCmd=%p, NvVendorDispatch=%p", upscaleTarget,
-                    queueDlssTarget, nvVendorTarget);
+    BRIDGE_LOG_INFO("Installed RE2 hooks: UpscalePass=%p, QueueDlssCmd=%p, NvVendorDispatch=%p, TaaPass=%p, "
+                    "JitterScale=%p, SetDlssMode=%p, ExecDlssPass=%p, BindCompute=%p",
+                    upscaleTarget, queueDlssTarget, nvVendorTarget, taaPassTarget, jitterScaleTarget, setDlssModeTarget,
+                    execDlssPassTarget, bindComputeTarget);
     return true;
 }
 
