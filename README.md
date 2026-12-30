@@ -52,7 +52,6 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 4 
 1. Install official **OptiScaler** into your RE2 folder as **`dxgi.dll`** and configure `OptiScaler.ini`:
    - `OverlayMenu=true`
    - `Dx12Upscaler=dlss` *(or `xess` / `fsr31`)*
-   - `EnableFsr2Inputs=true`
    - **`ManualInputPolling=true`** *(under `[Hotfix]` — required on OptiScaler `v0.9.5-final` so `Insert` opens the menu in RE2; not needed on `v10 Nightly`)*
 2. Download **`RE2-FSR2-OptiScaler-Bridge-Standalone.zip`** from Releases and extract all 3 files next to `re2.exe`:
    - `ffx_fsr2_api_x64.dll`
