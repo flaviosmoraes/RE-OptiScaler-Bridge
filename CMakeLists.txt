@@ -1,0 +1,97 @@
+cmake_minimum_required(VERSION 3.20)
+project(RE4_FSR2_OptiScaler_Bridge LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if (NOT MSVC)
+    message(FATAL_ERROR "This project targets Windows x64 with MSVC.")
+endif()
+
+include(FetchContent)
+
+add_compile_definitions(
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    UNICODE
+    _UNICODE
+)
+
+# ---------------------------------------------------------------------------
+# Microsoft Detours (fetched automatically by CMake, MIT License)
+# ---------------------------------------------------------------------------
+FetchContent_Declare(
+    detours_src
+    GIT_REPOSITORY https://github.com/microsoft/Detours.git
+    GIT_TAG        8ec477064c39a260fb6d9916c3e602168e63c0a4
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(detours_src)
+
+add_library(detours STATIC
+    ${detours_src_SOURCE_DIR}/src/detours.cpp
+    ${detours_src_SOURCE_DIR}/src/modules.cpp
+    ${detours_src_SOURCE_DIR}/src/disasm.cpp
+    ${detours_src_SOURCE_DIR}/src/image.cpp
+    ${detours_src_SOURCE_DIR}/src/creatwth.cpp
+    ${detours_src_SOURCE_DIR}/src/disolx64.cpp
+)
+target_include_directories(detours PUBLIC ${detours_src_SOURCE_DIR}/src)
+target_compile_definitions(detours PRIVATE _AMD64_)
+target_compile_options(detours PRIVATE /W0)
+
+# ---------------------------------------------------------------------------
+# 1. ffx_fsr2_api_x64.dll — FSR 2.1.2 C ABI shim hooked by unmodified OptiScaler
+# ---------------------------------------------------------------------------
+add_library(ffx_fsr2_api_x64 SHARED
+    src/ffx_fsr2_api_x64/ffx_fsr2_api_x64.cpp
+)
+target_include_directories(ffx_fsr2_api_x64 PRIVATE include)
+# CRITICAL: disable ICF so all 5 exported stubs keep unique addresses and >=16B
+# bodies for Detours hooks installed by standard OptiScaler.
+target_link_options(ffx_fsr2_api_x64 PRIVATE /OPT:NOICF)
+set_target_properties(ffx_fsr2_api_x64 PROPERTIES
+    OUTPUT_NAME "ffx_fsr2_api_x64"
+)
+
+# ---------------------------------------------------------------------------
+# 2. re4_fsr2_bridge.dll — Core RE4 FSR 2 bridge + REFramework C++ plugin
+# ---------------------------------------------------------------------------
+add_library(re4_fsr2_bridge SHARED
+    src/bridge/log.cpp
+    src/bridge/re4_engine.cpp
+    src/bridge/fsr2_client.cpp
+    src/bridge/d3d12_bridge.cpp
+    src/bridge/dllmain.cpp
+)
+target_include_directories(re4_fsr2_bridge PRIVATE include src/bridge)
+target_link_libraries(re4_fsr2_bridge PRIVATE detours d3d12 dxgi)
+target_compile_options(re4_fsr2_bridge PRIVATE /W4 /EHa)
+set_target_properties(re4_fsr2_bridge PROPERTIES
+    OUTPUT_NAME "re4_fsr2_bridge"
+)
+
+# ---------------------------------------------------------------------------
+# 3. version.dll — Optional standalone loader (when REFramework is not used)
+# ---------------------------------------------------------------------------
+add_library(version_loader SHARED
+    src/loader_version/version_proxy.cpp
+    src/loader_version/version.def
+)
+target_compile_options(version_loader PRIVATE /W4)
+set_target_properties(version_loader PROPERTIES
+    OUTPUT_NAME "version"
+)
+
+# ---------------------------------------------------------------------------
+# 4. Unit tests (ABI layout and shim export verification)
+# ---------------------------------------------------------------------------
+enable_testing()
+add_executable(bridge_tests
+    tests/bridge_tests.cpp
+)
+target_include_directories(bridge_tests PRIVATE include src/bridge)
+target_link_libraries(bridge_tests PRIVATE d3d12)
+target_compile_options(bridge_tests PRIVATE /W4)
+add_test(NAME bridge_tests COMMAND bridge_tests $<TARGET_FILE:ffx_fsr2_api_x64>)
