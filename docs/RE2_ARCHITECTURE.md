@@ -101,5 +101,4 @@ Our lightweight 8x8 D3D12 compute shader (`re2_mv_convert.cpp`) runs right befor
 
 - **`OverlayMenu=true`**: Required for the modern ImGui overlay and Frame Generation support.
 - **`ManualInputPolling=true`** *(OptiScaler `v0.9.5-final` only)*: RE2 consumes keyboard input outside standard `WndProc`, so enabling `ManualInputPolling=true` in `[Hotfix]` allows the `Insert` key to open the OptiScaler menu. *(OptiScaler `v10 Nightly` uses a new input system where `Insert` works out of the box.)*
-- **`MipmapBiasOverride=-0.6` and `MipmapBiasOverrideAll=true`**: RE2 creates its anisotropic texture samplers with `MipLODBias = 0.0` at startup; overriding the LOD bias ensures textures sample higher-resolution mipmaps appropriate for 1080p+ upscaling.
 - **DLSS Frame Generation (`OptiScaler v10 Nightly`)**: Requires running `OptiScaler/Streamlined_fetcher_windows.bat`, placing `nvngx_dlssg.dll` next to `re2.exe`, and selecting `FGInput=upscaler`, `FGOutput=dlssg`, `FGNvngxReplacement=None`.
