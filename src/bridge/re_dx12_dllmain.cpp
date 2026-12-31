@@ -17,6 +17,8 @@ const bridge::re_dx12::GameProfile& ActiveProfile()
 {
 #if defined(RE_BRIDGE_GAME_RE3)
     return bridge::re_dx12::GetRe3Profile();
+#elif defined(RE_BRIDGE_GAME_RE7)
+    return bridge::re_dx12::GetRe7Profile();
 #else
     return bridge::re_dx12::GetRe2Profile();
 #endif

@@ -1,21 +1,21 @@
-# Resident Evil 2 & Resident Evil 3 Remake — Engine Internals Reference
+# Resident Evil 2, Resident Evil 3 & Resident Evil 7 (DX12) — Engine Internals Reference
 
-Technical reference for updating or maintaining the shared `re_dx12` bridge (`src/bridge/re_dx12_engine.cpp`) if a future RE2 / RE3 Remake patch changes binary offsets, or when porting to another RE Engine DX12 Next-Gen title (e.g., RE7 DX12).
+Technical reference for updating or maintaining the shared `re_dx12` bridge (`src/bridge/re_dx12_engine.cpp`) if a future RE2 / RE3 / RE7 DX12 Next-Gen patch changes binary offsets.
 
-- **Target binaries:** `re2.exe` & `re3.exe` (Steam DirectX 12 Next-Gen builds, x64)
+- **Target binaries:** `re2.exe`, `re3.exe`, and `re7.exe` (Steam DirectX 12 Next-Gen builds, x64)
 - **Default ImageBase:** `0x140000000`
 
 ---
 
 ## 1. Per-Game `GameProfile` Differences
 
-Both games share the exact same `RenderOutput` layout, `SceneInfo` layout, `opcode 0x1d` payload, and 7 of 8 AOB signatures. Only three values differ between `re2.exe` and `re3.exe`:
+All three games share the exact same `RenderOutput` layout, `SceneInfo` layout, `opcode 0x1d` payload, and 7 of 8 AOB signatures. Only three values differ between `re2.exe`, `re3.exe`, and `re7.exe`:
 
-| Field | `re2.exe` (`GetRe2Profile()`) | `re3.exe` (`GetRe3Profile()`) | Purpose |
-|---|---:|---:|---|
-| `bindComputeDevOffset` | `0x30cbd0` | `0x30cbe0` | Offset of cached `ComputeRootSignature` inside `RenderDeviceDX12` (used in `BindComputePipeline` AOB) |
-| `amdVtableRva` | `0x5A49920` | `0x5E94D10` | AMD `VendorExtension` vtable RVA (slot `[28]` / `+0xe0` patched for non-NVIDIA GPUs) |
-| `intelVtableRva` | `0x5A20120` | `0x5E94EC0` | Intel `VendorExtension` vtable RVA (slot `[28]` / `+0xe0` patched for non-NVIDIA GPUs) |
+| Field | `re2.exe` (`GetRe2Profile()`) | `re3.exe` (`GetRe3Profile()`) | `re7.exe` (`GetRe7Profile()`) | Purpose |
+|---|---:|---:|---:|---|
+| `bindComputeDevOffset` | `0x30cbd0` | `0x30cbe0` | `0x30cbd0` | Offset of cached `ComputeRootSignature` inside `RenderDeviceDX12` (used in `BindComputePipeline` AOB) |
+| `amdVtableRva` | `0x5A49920` | `0x5E94D10` | `0x5D72B80` | AMD `VendorExtension` vtable RVA (slot `[28]` / `+0xe0` patched for non-NVIDIA GPUs) |
+| `intelVtableRva` | `0x5A20120` | `0x5E94EC0` | `0x5D72D30` | Intel `VendorExtension` vtable RVA (slot `[28]` / `+0xe0` patched for non-NVIDIA GPUs) |
 
 ---
 
@@ -86,7 +86,7 @@ uint8_t __fastcall BindComputePipeline(uintptr_t device, uintptr_t stateCache, v
 ```text
 48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 49 8B F1 4D 8B F0 48 8B FA 48 8B D9 4C 39 8A B0 02 00 00 74 7E 48 8B 81 <devOff:4 LE> 48 39 82 C0 02 00 00 74 22
 ```
-Where `<devOff:4 LE>` is `D0 CB 30 00` for RE2 (`0x30cbd0`) and `E0 CB 30 00` for RE3 (`0x30cbe0`).
+Where `<devOff:4 LE>` is `D0 CB 30 00` for RE2/RE7 (`0x30cbd0`) and `E0 CB 30 00` for RE3 (`0x30cbe0`).
 
 ---
 

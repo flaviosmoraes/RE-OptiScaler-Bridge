@@ -544,6 +544,19 @@ const GameProfile& GetRe3Profile()
     return kRe3;
 }
 
+const GameProfile& GetRe7Profile()
+{
+    static constexpr GameProfile kRe7 {
+        "RE7",
+        L"re7",
+        L"re7.exe",
+        0x30cbd0u,
+        0x5D72B80u,
+        0x5D72D30u,
+    };
+    return kRe7;
+}
+
 bool InstallEngineHooks(const GameProfile& profile)
 {
     if (g_hooksActive.load(std::memory_order_acquire))

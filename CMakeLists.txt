@@ -113,6 +113,26 @@ set_target_properties(re3_fsr2_bridge PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
+# 2d. re7_fsr2_bridge.dll — RE7 Biohazard DX12 bridge (shared RE Engine DX12 core)
+# ---------------------------------------------------------------------------
+add_library(re7_fsr2_bridge SHARED
+    src/bridge/log.cpp
+    src/bridge/re4_engine.cpp
+    src/bridge/mv_convert.cpp
+    src/bridge/re_dx12_engine.cpp
+    src/bridge/fsr2_client.cpp
+    src/bridge/d3d12_bridge.cpp
+    src/bridge/re_dx12_dllmain.cpp
+)
+target_include_directories(re7_fsr2_bridge PRIVATE include src/bridge)
+target_compile_definitions(re7_fsr2_bridge PRIVATE RE_BRIDGE_GAME_RE7)
+target_link_libraries(re7_fsr2_bridge PRIVATE detours d3d12 dxgi)
+target_compile_options(re7_fsr2_bridge PRIVATE /W4 /EHa)
+set_target_properties(re7_fsr2_bridge PROPERTIES
+    OUTPUT_NAME "re7_fsr2_bridge"
+)
+
+# ---------------------------------------------------------------------------
 # 2d. re8_fsr2_bridge.dll — Resident Evil Village (RE8) bridge
 # ---------------------------------------------------------------------------
 add_library(re8_fsr2_bridge SHARED
