@@ -90,6 +90,7 @@ double g_secondsPerTick = 0.0;
 struct CmdListState
 {
     ID3D12PipelineState* pso = nullptr;
+    ID3D12RootSignature* computeRootSig = nullptr;
     std::array<ID3D12DescriptorHeap*, 2> heaps {};
     UINT heapCount = 0;
 };
@@ -119,6 +120,7 @@ using CreateCommandListFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D
                                                         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
 using SetPipelineStateFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
 using SetDescriptorHeapsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, ID3D12DescriptorHeap* const*);
+using SetComputeRootSignatureFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*);
 using DispatchFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
 using ResetFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
 
@@ -127,6 +129,7 @@ CreateComputePSOFn o_CreateComputePSO = nullptr;
 CreateCommandListFn o_CreateCommandList = nullptr;
 SetPipelineStateFn o_SetPipelineState = nullptr;
 SetDescriptorHeapsFn o_SetDescriptorHeaps = nullptr;
+SetComputeRootSignatureFn o_SetComputeRootSignature = nullptr;
 DispatchFn o_Dispatch = nullptr;
 ResetFn o_Reset = nullptr;
 
@@ -461,6 +464,16 @@ void STDMETHODCALLTYPE hkSetDescriptorHeaps(ID3D12GraphicsCommandList* list, UIN
     o_SetDescriptorHeaps(list, count, heaps);
 }
 
+void STDMETHODCALLTYPE hkSetComputeRootSignature(ID3D12GraphicsCommandList* list, ID3D12RootSignature* rootSig)
+{
+    if (!g_inBridgeEval && list != nullptr)
+    {
+        std::unique_lock lock(g_cmdMutex);
+        g_cmdStates[list].computeRootSig = rootSig;
+    }
+    o_SetComputeRootSignature(list, rootSig);
+}
+
 HRESULT STDMETHODCALLTYPE hkReset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* alloc,
                                   ID3D12PipelineState* initPso)
 {
@@ -470,6 +483,7 @@ HRESULT STDMETHODCALLTYPE hkReset(ID3D12GraphicsCommandList* list, ID3D12Command
         std::unique_lock lock(g_cmdMutex);
         auto& st = g_cmdStates[list];
         st.pso = initPso;
+        st.computeRootSig = nullptr;
         st.heapCount = 0;
     }
     return hr;
@@ -556,6 +570,10 @@ void STDMETHODCALLTYPE hkDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT 
                     const bool ok = bridge::fsr2::Dispatch(device.Get(), list, entry.snap);
                     if (state.heapCount > 0)
                         o_SetDescriptorHeaps(list, state.heapCount, state.heaps.data());
+                    if (state.computeRootSig != nullptr && o_SetComputeRootSignature != nullptr)
+                        o_SetComputeRootSignature(list, state.computeRootSig);
+                    if (state.pso != nullptr && o_SetPipelineState != nullptr)
+                        o_SetPipelineState(list, state.pso);
 
                     g_inBridgeEval = false;
 
@@ -579,6 +597,7 @@ void EnsureCmdListHooked(ID3D12GraphicsCommandList* list)
     o_Dispatch = reinterpret_cast<DispatchFn>(vtbl[14]);
     o_SetPipelineState = reinterpret_cast<SetPipelineStateFn>(vtbl[25]);
     o_SetDescriptorHeaps = reinterpret_cast<SetDescriptorHeapsFn>(vtbl[28]);
+    o_SetComputeRootSignature = reinterpret_cast<SetComputeRootSignatureFn>(vtbl[29]);
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
@@ -586,6 +605,7 @@ void EnsureCmdListHooked(ID3D12GraphicsCommandList* list)
     DetourAttach(reinterpret_cast<PVOID*>(&o_Dispatch), hkDispatch);
     DetourAttach(reinterpret_cast<PVOID*>(&o_SetPipelineState), hkSetPipelineState);
     DetourAttach(reinterpret_cast<PVOID*>(&o_SetDescriptorHeaps), hkSetDescriptorHeaps);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_SetComputeRootSignature), hkSetComputeRootSignature);
     if (DetourTransactionCommit() == NO_ERROR)
         BRIDGE_LOG_INFO("Hooked RE8 ID3D12GraphicsCommandList vtable");
     else
