@@ -21,6 +21,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace bridge::dmc5
 {
@@ -39,10 +40,25 @@ struct Dmc5FrameEntry
 struct CmdListState
 {
     ID3D12PipelineState* pso = nullptr;
+    ID3D12PipelineState* deferredBloomPso = nullptr;
+    ID3D12PipelineState* deferredToneMapPso = nullptr;
     ID3D12RootSignature* graphicsRootSig = nullptr;
     std::array<ID3D12DescriptorHeap*, 2> heaps {};
     UINT heapCount = 0;
     bool fxaaSkipped = false;
+    bool bloomDeferred = false;
+    bool toneMapDeferred = false;
+    bool sawToneMap = false;
+    bool sawPostToneMapPass = false;
+    // Live graphics root bindings (RE Engine skips redundant SetGraphicsRoot* calls across passes!)
+    std::array<D3D12_GPU_VIRTUAL_ADDRESS, 10> curCbv {};
+    std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 8> curTable {};
+    // Snapshots captured at BloomComposite and ToneMapping draw calls
+    std::array<D3D12_GPU_VIRTUAL_ADDRESS, 10> bloomCbv {};
+    std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 8> bloomTable {};
+    std::array<D3D12_GPU_VIRTUAL_ADDRESS, 10> tmCbv {};
+    std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 8> tmTable {};
+    D3D12_GPU_VIRTUAL_ADDRESS copyCbv2 = 0;
 };
 
 // Stream subobject parser for ID3D12Device2::CreatePipelineState
@@ -106,11 +122,12 @@ size_t SubobjectStepSize(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type)
 }
 
 bool ParseGraphicsStreamPS(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_BYTECODE& outVs,
-                           D3D12_SHADER_BYTECODE& outPs, D3D12_RT_FORMAT_ARRAY& outRtv)
+                           D3D12_SHADER_BYTECODE& outPs, D3D12_RT_FORMAT_ARRAY& outRtv, D3D12_BLEND_DESC& outBlend)
 {
     outVs = {};
     outPs = {};
     outRtv = {};
+    outBlend = {};
     if (desc == nullptr || desc->pPipelineStateSubobjectStream == nullptr || desc->SizeInBytes < sizeof(void*))
         return false;
 
@@ -133,64 +150,202 @@ bool ParseGraphicsStreamPS(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_S
         }
         else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS)
             outRtv = reinterpret_cast<const StreamSubobject<D3D12_RT_FORMAT_ARRAY>*>(cursor)->inner;
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND)
+            outBlend = reinterpret_cast<const StreamSubobject<D3D12_BLEND_DESC>*>(cursor)->inner;
 
         cursor += step;
     }
     return foundPs;
 }
 
-std::atomic<ID3D12PipelineState*> g_upscalePso { nullptr };
-std::atomic<ID3D12PipelineState*> g_fxaaPso { nullptr };
-std::atomic<ID3D12PipelineState*> g_toneMapPso { nullptr };
+struct PsoSet
+{
+    static constexpr size_t kMax = 8;
+    std::array<std::atomic<ID3D12PipelineState*>, kMax> items {};
+
+    void Add(ID3D12PipelineState* pso)
+    {
+        if (pso == nullptr)
+            return;
+        for (auto& slot : items)
+        {
+            ID3D12PipelineState* cur = slot.load(std::memory_order_acquire);
+            if (cur == pso)
+                return;
+            if (cur == nullptr)
+            {
+                ID3D12PipelineState* expected = nullptr;
+                if (slot.compare_exchange_strong(expected, pso, std::memory_order_release, std::memory_order_relaxed))
+                    return;
+                if (expected == pso)
+                    return;
+            }
+        }
+    }
+
+    bool Contains(ID3D12PipelineState* pso) const
+    {
+        if (pso == nullptr)
+            return false;
+        for (const auto& slot : items)
+        {
+            ID3D12PipelineState* cur = slot.load(std::memory_order_relaxed);
+            if (cur == nullptr)
+                return false;
+            if (cur == pso)
+                return true;
+        }
+        return false;
+    }
+};
+
+PsoSet g_upscalePsos;
+PsoSet g_fxaaPsos;
+PsoSet g_toneMapPsos;
+PsoSet g_bloomCompositePsos;
+PsoSet g_bloomExtractPsos;
 std::atomic<bool> g_hooksActive { false };
 std::atomic<bool> g_upscalerActive { false };
 std::atomic<bool> g_optiScalerFailed { false };
 std::atomic<uint64_t> g_taaFrame { 0 };
 std::atomic<uint64_t> g_lastUpscaleFrame { 0 };
+// When > 0, an intermediate post-ToneMapping pass (such as the ESC pause-menu blur PSO 1416)
+// is active between ToneMapping and CopyImageWithDepth, so ToneMapping must run in-place.
+std::atomic<uint32_t> g_postToneMapBypassFrames { 0 };
 
-std::mutex g_zeroCbvMutex;
-ComPtr<ID3D12Resource> g_zeroCbvBuf;
-std::atomic<D3D12_GPU_VIRTUAL_ADDRESS> g_zeroCbvGpuVa { 0 };
+std::mutex g_upscaledHdrMutex;
+ComPtr<ID3D12Resource> g_upscaledHdr;
+ComPtr<ID3D12Resource> g_prevCleanHdr; // Stabilized pre-Bloom HDR copy for jitter-free BloomExtract
+ComPtr<ID3D12DescriptorHeap> g_nativeTmRtvHeap;
+std::atomic<ID3D12Resource*> g_upscaledHdrFast { nullptr };
+std::atomic<ID3D12Resource*> g_prevCleanHdrFast { nullptr };
+std::atomic<bool> g_prevCleanHdrValid { false };
+std::atomic<SIZE_T> g_nativeTmRtvFast { 0 };
+std::atomic<SIZE_T> g_upscaledHdrRtvFast { 0 };
+std::atomic<UINT> g_upscaledHdrWidth { 0 };
+std::atomic<UINT> g_upscaledHdrHeight { 0 };
 
-D3D12_GPU_VIRTUAL_ADDRESS EnsureZeroCbv(ID3D12Device* dev)
+ID3D12Resource* EnsureUpscaledHdr(ID3D12Device* dev, UINT width, UINT height,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE& outFinalRtvHandle,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE& outHdrRtvHandle, ID3D12Resource*& outPrevCleanHdr)
 {
-    D3D12_GPU_VIRTUAL_ADDRESS va = g_zeroCbvGpuVa.load(std::memory_order_acquire);
-    if (va != 0 || dev == nullptr)
-        return va;
+    outFinalRtvHandle = {};
+    outHdrRtvHandle = {};
+    outPrevCleanHdr = nullptr;
+    if (dev == nullptr || width == 0 || height == 0)
+        return nullptr;
 
-    std::lock_guard lock(g_zeroCbvMutex);
-    va = g_zeroCbvGpuVa.load(std::memory_order_relaxed);
-    if (va != 0)
-        return va;
+    // Lock-free steady-state fast path (zero mutex overhead per frame)
+    if (g_upscaledHdrWidth.load(std::memory_order_acquire) == width &&
+        g_upscaledHdrHeight.load(std::memory_order_relaxed) == height)
+    {
+        ID3D12Resource* cached = g_upscaledHdrFast.load(std::memory_order_relaxed);
+        const SIZE_T cachedFinalRtv = g_nativeTmRtvFast.load(std::memory_order_relaxed);
+        const SIZE_T cachedHdrRtv = g_upscaledHdrRtvFast.load(std::memory_order_relaxed);
+        if (cached != nullptr && cachedFinalRtv != 0 && cachedHdrRtv != 0)
+        {
+            outFinalRtvHandle.ptr = cachedFinalRtv;
+            outHdrRtvHandle.ptr = cachedHdrRtv;
+            outPrevCleanHdr = g_prevCleanHdrFast.load(std::memory_order_relaxed);
+            return cached;
+        }
+    }
+
+    std::lock_guard lock(g_upscaledHdrMutex);
+    const UINT rtvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    if (!g_nativeTmRtvHeap)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 2;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_nativeTmRtvHeap))) || !g_nativeTmRtvHeap)
+            return nullptr;
+        const SIZE_T basePtr = g_nativeTmRtvHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+        g_nativeTmRtvFast.store(basePtr, std::memory_order_relaxed);
+        g_upscaledHdrRtvFast.store(basePtr + rtvInc, std::memory_order_release);
+    }
+    outFinalRtvHandle.ptr = g_nativeTmRtvFast.load(std::memory_order_relaxed);
+    outHdrRtvHandle.ptr = g_upscaledHdrRtvFast.load(std::memory_order_relaxed);
+
+    if (g_upscaledHdr && g_upscaledHdrWidth.load(std::memory_order_relaxed) == width &&
+        g_upscaledHdrHeight.load(std::memory_order_relaxed) == height)
+    {
+        outPrevCleanHdr = g_prevCleanHdr.Get();
+        return g_upscaledHdr.Get();
+    }
 
     D3D12_HEAP_PROPERTIES heap {};
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC desc {};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = 256;
-    desc.Height = 1;
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
     desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
-    ComPtr<ID3D12Resource> buf;
-    if (SUCCEEDED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                               nullptr, IID_PPV_ARGS(&buf))) &&
-        buf)
+    ComPtr<ID3D12Resource> tex;
+    if (SUCCEEDED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tex))) &&
+        tex)
     {
-        void* mapped = nullptr;
-        D3D12_RANGE empty { 0, 0 };
-        if (SUCCEEDED(buf->Map(0, &empty, &mapped)) && mapped != nullptr)
+        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc {};
+        rtvDesc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        dev->CreateRenderTargetView(tex.Get(), &rtvDesc, outHdrRtvHandle);
+
+        D3D12_RESOURCE_DESC cleanDesc = desc;
+        cleanDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ComPtr<ID3D12Resource> cleanTex;
+        if (SUCCEEDED(dev->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &cleanDesc,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                IID_PPV_ARGS(&cleanTex))) &&
+            cleanTex)
         {
-            std::memset(mapped, 0, 256);
-            buf->Unmap(0, nullptr);
+            g_prevCleanHdr = std::move(cleanTex);
+            g_prevCleanHdrFast.store(g_prevCleanHdr.Get(), std::memory_order_relaxed);
         }
-        va = buf->GetGPUVirtualAddress();
-        g_zeroCbvBuf = std::move(buf);
-        g_zeroCbvGpuVa.store(va, std::memory_order_release);
+        g_prevCleanHdrValid.store(false, std::memory_order_release);
+
+        g_upscaledHdr = std::move(tex);
+        g_upscaledHdrFast.store(g_upscaledHdr.Get(), std::memory_order_relaxed);
+        g_upscaledHdrHeight.store(height, std::memory_order_relaxed);
+        g_upscaledHdrWidth.store(width, std::memory_order_release);
+        outPrevCleanHdr = g_prevCleanHdr.Get();
+        BRIDGE_LOG_INFO("Allocated DMC5 pre-Bloom/ToneMapping upscaled HDR target %ux%u (R11G11B10_FLOAT)", width,
+                        height);
+        return g_upscaledHdr.Get();
     }
-    return va;
+    return nullptr;
+}
+
+// Automatic texture mipmap LOD bias (official DLSS/FSR2 formula: log2(renderWidth / displayWidth)).
+// Tracks 3D scene texture samplers created via ID3D12Device::CreateSampler and updates them in-place
+// only when render/display resolution changes (zero per-frame overhead).
+struct TrackedSampler
+{
+    ID3D12Device* dev = nullptr;
+    D3D12_SAMPLER_DESC origDesc {};
+    D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle {};
+};
+
+std::mutex g_samplerMutex;
+std::vector<TrackedSampler> g_trackedSamplers;
+std::atomic<float> g_appliedMipBias { 0.0f };
+
+bool IsSceneTextureSampler(const D3D12_SAMPLER_DESC& d)
+{
+    if (d.Filter == D3D12_FILTER_ANISOTROPIC)
+        return true;
+    if (d.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR && d.AddressU != D3D12_TEXTURE_ADDRESS_MODE_CLAMP &&
+        d.AddressV != D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
+        return true;
+    return false;
 }
 
 // DXBC container digest for DMC5 CopyImageWithDepth PS (2184 bytes).
@@ -497,20 +652,166 @@ using CreatePipelineStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const 
                                                           REFIID, void**);
 using CreateCommandListFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE,
                                                         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+using CreateSamplerFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_SAMPLER_DESC*,
+                                                 D3D12_CPU_DESCRIPTOR_HANDLE);
+using CopyDescriptorsFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
+                                                   UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
+                                                   D3D12_DESCRIPTOR_HEAP_TYPE);
+using CopyDescriptorsSimpleFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                                         D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE);
 using ResetFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
 using DrawInstancedFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, UINT);
 using SetPipelineStateFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
 using SetDescriptorHeapsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, ID3D12DescriptorHeap* const*);
 using SetGraphicsRootSignatureFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*);
+using SetGraphicsRootDescriptorTableFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT,
+                                                                  D3D12_GPU_DESCRIPTOR_HANDLE);
+using SetGraphicsRootConstantBufferViewFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT,
+                                                                     D3D12_GPU_VIRTUAL_ADDRESS);
 
 D3D12CreateDeviceFn o_D3D12CreateDevice = nullptr;
 CreatePipelineStateFn o_CreatePipelineState = nullptr;
 CreateCommandListFn o_CreateCommandList = nullptr;
+CreateSamplerFn o_CreateSampler = nullptr;
+CopyDescriptorsFn o_CopyDescriptors = nullptr;
+CopyDescriptorsSimpleFn o_CopyDescriptorsSimple = nullptr;
 ResetFn o_Reset = nullptr;
 DrawInstancedFn o_DrawInstanced = nullptr;
 SetPipelineStateFn o_SetPipelineState = nullptr;
 SetDescriptorHeapsFn o_SetDescriptorHeaps = nullptr;
 SetGraphicsRootSignatureFn o_SetGraphicsRootSignature = nullptr;
+SetGraphicsRootDescriptorTableFn o_SetGraphicsRootDescriptorTable = nullptr;
+SetGraphicsRootConstantBufferViewFn o_SetGraphicsRootConstantBufferView = nullptr;
+
+void UpdateSceneMipBias(float desiredBias)
+{
+    if (o_CreateSampler == nullptr)
+        return;
+    // Lock-free fast path: skip mutex completely on steady-state frames
+    if (std::fabs(desiredBias - g_appliedMipBias.load(std::memory_order_relaxed)) < 0.001f)
+        return;
+
+    std::lock_guard lock(g_samplerMutex);
+    if (std::fabs(desiredBias - g_appliedMipBias.load(std::memory_order_relaxed)) < 0.001f)
+        return;
+    g_appliedMipBias.store(desiredBias, std::memory_order_release);
+    for (const auto& entry : g_trackedSamplers)
+    {
+        if (entry.dev == nullptr)
+            continue;
+        D3D12_SAMPLER_DESC d = entry.origDesc;
+        d.MipLODBias = std::clamp(entry.origDesc.MipLODBias + desiredBias, -16.0f, 15.99f);
+        o_CreateSampler(entry.dev, &d, entry.cpuHandle);
+    }
+    BRIDGE_LOG_INFO("Updated DMC5 automatic texture MipLODBias to %.3f across %zu scene samplers", desiredBias,
+                    g_trackedSamplers.size());
+}
+
+void TrackSamplerHandleLocked(ID3D12Device* dev, const D3D12_SAMPLER_DESC& origDesc,
+                              D3D12_CPU_DESCRIPTOR_HANDLE handle)
+{
+    for (auto& e : g_trackedSamplers)
+    {
+        if (e.cpuHandle.ptr == handle.ptr)
+        {
+            e.dev = dev;
+            e.origDesc = origDesc;
+            return;
+        }
+    }
+    g_trackedSamplers.push_back(TrackedSampler { dev, origDesc, handle });
+}
+
+void STDMETHODCALLTYPE hkCreateSampler(ID3D12Device* dev, const D3D12_SAMPLER_DESC* pDesc,
+                                       D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
+{
+    if (pDesc != nullptr && dev != nullptr && IsSceneTextureSampler(*pDesc))
+    {
+        D3D12_SAMPLER_DESC biased = *pDesc;
+        {
+            std::lock_guard lock(g_samplerMutex);
+            TrackSamplerHandleLocked(dev, *pDesc, destDescriptor);
+            const float curBias = g_appliedMipBias.load(std::memory_order_relaxed);
+            if (std::fabs(curBias) >= 0.001f)
+                biased.MipLODBias = std::clamp(pDesc->MipLODBias + curBias, -16.0f, 15.99f);
+        }
+        o_CreateSampler(dev, &biased, destDescriptor);
+        return;
+    }
+    o_CreateSampler(dev, pDesc, destDescriptor);
+}
+
+void TrackCopiedSamplerLocked(ID3D12Device* dev, SIZE_T srcPtr, SIZE_T dstPtr)
+{
+    for (size_t i = 0; i < g_trackedSamplers.size(); ++i)
+    {
+        if (g_trackedSamplers[i].cpuHandle.ptr == srcPtr)
+        {
+            const D3D12_SAMPLER_DESC orig = g_trackedSamplers[i].origDesc;
+            TrackSamplerHandleLocked(dev, orig, D3D12_CPU_DESCRIPTOR_HANDLE { dstPtr });
+            return;
+        }
+    }
+}
+
+void STDMETHODCALLTYPE hkCopyDescriptorsSimple(ID3D12Device* dev, UINT numDescriptors,
+                                               D3D12_CPU_DESCRIPTOR_HANDLE destDescriptorRangeStart,
+                                               D3D12_CPU_DESCRIPTOR_HANDLE srcDescriptorRangeStart,
+                                               D3D12_DESCRIPTOR_HEAP_TYPE descriptorHeapsType)
+{
+    o_CopyDescriptorsSimple(dev, numDescriptors, destDescriptorRangeStart, srcDescriptorRangeStart,
+                            descriptorHeapsType);
+    if (descriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && dev != nullptr && numDescriptors > 0)
+    {
+        const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        std::lock_guard lock(g_samplerMutex);
+        for (UINT i = 0; i < numDescriptors; ++i)
+        {
+            TrackCopiedSamplerLocked(dev, srcDescriptorRangeStart.ptr + static_cast<SIZE_T>(i) * inc,
+                                     destDescriptorRangeStart.ptr + static_cast<SIZE_T>(i) * inc);
+        }
+    }
+}
+
+void STDMETHODCALLTYPE hkCopyDescriptors(ID3D12Device* dev, UINT numDestDescriptorRanges,
+                                         const D3D12_CPU_DESCRIPTOR_HANDLE* pDestDescriptorRangeStarts,
+                                         const UINT* pDestDescriptorRangeSizes, UINT numSrcDescriptorRanges,
+                                         const D3D12_CPU_DESCRIPTOR_HANDLE* pSrcDescriptorRangeStarts,
+                                         const UINT* pSrcDescriptorRangeSizes,
+                                         D3D12_DESCRIPTOR_HEAP_TYPE descriptorHeapsType)
+{
+    o_CopyDescriptors(dev, numDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
+                      numSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, descriptorHeapsType);
+    if (descriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && dev != nullptr &&
+        pDestDescriptorRangeStarts != nullptr && pSrcDescriptorRangeStarts != nullptr && numDestDescriptorRanges > 0 &&
+        numSrcDescriptorRanges > 0)
+    {
+        const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        std::lock_guard lock(g_samplerMutex);
+        UINT dr = 0, di = 0, sr = 0, si = 0;
+        while (dr < numDestDescriptorRanges && sr < numSrcDescriptorRanges)
+        {
+            const UINT dCount = (pDestDescriptorRangeSizes != nullptr) ? pDestDescriptorRangeSizes[dr] : 1u;
+            const UINT sCount = (pSrcDescriptorRangeSizes != nullptr) ? pSrcDescriptorRangeSizes[sr] : 1u;
+            if (di >= dCount)
+            {
+                ++dr;
+                di = 0;
+                continue;
+            }
+            if (si >= sCount)
+            {
+                ++sr;
+                si = 0;
+                continue;
+            }
+            TrackCopiedSamplerLocked(dev, pSrcDescriptorRangeStarts[sr].ptr + static_cast<SIZE_T>(si) * inc,
+                                     pDestDescriptorRangeStarts[dr].ptr + static_cast<SIZE_T>(di) * inc);
+            ++di;
+            ++si;
+        }
+    }
+}
 
 std::atomic<bool> g_deviceHooked { false };
 std::atomic<bool> g_cmdListHooked { false };
@@ -726,12 +1027,20 @@ void __fastcall Hook_UpscalePass(uintptr_t renderOutput, uintptr_t renderCtx, ui
         Dmc5FrameEntry entry {};
         if (TryCaptureFrameSafe(renderOutput, pingPongIdx, entry))
         {
+            const float desiredBias = std::log2(static_cast<float>(entry.snap.renderWidth) /
+                                                static_cast<float>(entry.snap.displayWidth));
+            UpdateSceneMipBias(desiredBias);
+
             g_lastUpscaleFrame.store(g_taaFrame.load(std::memory_order_relaxed), std::memory_order_release);
             g_upscalerActive.store(true, std::memory_order_release);
             std::lock_guard lock(g_queueMutex);
             if (g_frameQueue.size() >= 8)
                 g_frameQueue.pop_front();
             g_frameQueue.push_back(std::move(entry));
+        }
+        else if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+        {
+            UpdateSceneMipBias(0.0f);
         }
     }
     g_origUpscalePass(renderOutput, renderCtx, earlyFlag, pingPongIdx);
@@ -742,7 +1051,10 @@ void __fastcall Hook_TaaPass(uintptr_t toneMapImpl, uintptr_t renderCtx, uint32_
     const uint64_t frame = g_taaFrame.fetch_add(1, std::memory_order_relaxed) + 1;
     const uint64_t lastUp = g_lastUpscaleFrame.load(std::memory_order_acquire);
     if (frame > lastUp + 2)
-        g_upscalerActive.store(false, std::memory_order_release);
+    {
+        if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+            UpdateSceneMipBias(0.0f);
+    }
 
     if (g_upscalerActive.load(std::memory_order_acquire) && !g_optiScalerFailed.load(std::memory_order_acquire) &&
         toneMapImpl != 0)
@@ -794,6 +1106,27 @@ void STDMETHODCALLTYPE hkSetGraphicsRootSignature(ID3D12GraphicsCommandList* lis
     o_SetGraphicsRootSignature(list, rootSig);
 }
 
+void STDMETHODCALLTYPE hkSetGraphicsRootDescriptorTable(ID3D12GraphicsCommandList* list, UINT rootParameterIndex,
+                                                        D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor)
+{
+    if (!g_inBridgeEval && list != nullptr && rootParameterIndex < 8)
+        GetCmdStateFast(list)->curTable[rootParameterIndex] = baseDescriptor;
+    o_SetGraphicsRootDescriptorTable(list, rootParameterIndex, baseDescriptor);
+}
+
+void STDMETHODCALLTYPE hkSetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList* list, UINT rootParameterIndex,
+                                                           D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
+{
+    if (!g_inBridgeEval && list != nullptr && rootParameterIndex < 10)
+    {
+        auto* st = GetCmdStateFast(list);
+        st->curCbv[rootParameterIndex] = bufferLocation;
+        if (rootParameterIndex == 2 && g_upscalePsos.Contains(st->pso))
+            st->copyCbv2 = bufferLocation;
+    }
+    o_SetGraphicsRootConstantBufferView(list, rootParameterIndex, bufferLocation);
+}
+
 HRESULT STDMETHODCALLTYPE hkReset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* alloc,
                                   ID3D12PipelineState* initPso)
 {
@@ -802,11 +1135,66 @@ HRESULT STDMETHODCALLTYPE hkReset(ID3D12GraphicsCommandList* list, ID3D12Command
     {
         auto* st = GetCmdStateFast(list);
         st->pso = initPso;
+        st->deferredBloomPso = nullptr;
+        st->deferredToneMapPso = nullptr;
         st->graphicsRootSig = nullptr;
         st->heapCount = 0;
         st->fxaaSkipped = false;
+        st->bloomDeferred = false;
+        st->toneMapDeferred = false;
+        st->sawToneMap = false;
+        st->sawPostToneMapPass = false;
+        st->curCbv.fill(0);
+        st->curTable.fill({});
+        st->bloomCbv.fill(0);
+        st->bloomTable.fill({});
+        st->tmCbv.fill(0);
+        st->tmTable.fill({});
+        st->copyCbv2 = 0;
     }
     return hr;
+}
+
+bool PatchTable0Slot10Srv(ID3D12Device* device, const CmdListState* state, D3D12_GPU_DESCRIPTOR_HANDLE table0,
+                          ID3D12Resource* hdrResource)
+{
+    if (device == nullptr || state == nullptr || hdrResource == nullptr || table0.ptr == 0)
+        return false;
+
+    ID3D12DescriptorHeap* srvHeap = nullptr;
+    for (UINT i = 0; i < state->heapCount; ++i)
+    {
+        if (state->heaps[i] != nullptr && state->heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        {
+            srvHeap = state->heaps[i];
+            break;
+        }
+    }
+    if (srvHeap == nullptr)
+        return false;
+
+    const D3D12_DESCRIPTOR_HEAP_DESC hd = srvHeap->GetDesc();
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT64 gpuStart = srvHeap->GetGPUDescriptorHandleForHeapStart().ptr;
+    const UINT64 cpuStart = srvHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    if (table0.ptr < gpuStart)
+        return false;
+
+    // In DMC5's post-process root table 0 (verified in PIX capture for both ToneMapping and BloomExtract):
+    //   slots 0..5 = cb4..cb9, slots 6..9 = auxiliary SRVs, slot 10 = t0 (SourceImage, R11G11B10_FLOAT).
+    const UINT64 offsetBytes = table0.ptr - gpuStart;
+    const UINT64 slot10Bytes = offsetBytes + static_cast<UINT64>(10) * inc;
+    if (slot10Bytes + inc > static_cast<UINT64>(hd.NumDescriptors) * inc)
+        return false;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc {};
+    srvDesc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Texture2D.MipLevels = 1;
+    D3D12_CPU_DESCRIPTOR_HANDLE slot10Cpu { cpuStart + slot10Bytes };
+    device->CreateShaderResourceView(hdrResource, &srvDesc, slot10Cpu);
+    return true;
 }
 
 void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT vertexCount, UINT instanceCount,
@@ -815,28 +1203,70 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT ver
     if (!g_inBridgeEval && list != nullptr && vertexCount == 3 && instanceCount == 1)
     {
         CmdListState* state = GetCmdStateFast(list);
-        if (state->pso != nullptr && state->pso == g_toneMapPso.load(std::memory_order_relaxed) &&
-            g_upscalerActive.load(std::memory_order_relaxed) && !g_optiScalerFailed.load(std::memory_order_relaxed))
+        if (g_bloomExtractPsos.Contains(state->pso) && g_upscalerActive.load(std::memory_order_relaxed) &&
+            !g_optiScalerFailed.load(std::memory_order_relaxed) &&
+            g_postToneMapBypassFrames.load(std::memory_order_acquire) == 0 &&
+            g_prevCleanHdrValid.load(std::memory_order_acquire))
         {
-            // Zero LensDistortionParam (root param 5 / cb3) so ToneMapping takes its exact 1:1 `ld` branch
-            // instead of bilinear-warping Color by 2.5-5px away from Depth & Motion Vectors!
-            D3D12_GPU_VIRTUAL_ADDRESS zeroVa = g_zeroCbvGpuVa.load(std::memory_order_acquire);
-            if (zeroVa == 0)
+            // Feed BloomExtract from the temporally stabilized pre-Bloom upscaled HDR (instead of jittered
+            // low-res HDR) so thin wet specular highlights never flicker in/out of the bloom threshold!
+            ID3D12Resource* cleanHdr = g_prevCleanHdrFast.load(std::memory_order_relaxed);
+            if (cleanHdr != nullptr && state->curTable[0].ptr != 0)
             {
                 ComPtr<ID3D12Device> dev;
-                if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&dev))) && dev)
-                    zeroVa = EnsureZeroCbv(dev.Get());
-            }
-            if (zeroVa != 0)
-            {
-                list->SetGraphicsRootConstantBufferView(5, zeroVa);
-                static std::atomic_flag loggedLd {};
-                if (!loggedLd.test_and_set())
-                    BRIDGE_LOG_INFO("Disabled DMC5 pre-upscale ToneMapping LensDistortion for 1:1 Color/Depth/MV alignment");
+                if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&dev))) && dev &&
+                    PatchTable0Slot10Srv(dev.Get(), state, state->curTable[0], cleanHdr))
+                {
+                    static std::atomic_flag loggedBe {};
+                    if (!loggedBe.test_and_set())
+                        BRIDGE_LOG_INFO("Feeding temporally stabilized clean HDR into DMC5 BloomExtract");
+                }
             }
         }
-        if (state->pso != nullptr && state->pso == g_fxaaPso.load(std::memory_order_relaxed) &&
-            g_upscalerActive.load(std::memory_order_relaxed) && !g_optiScalerFailed.load(std::memory_order_relaxed))
+        else if (g_bloomCompositePsos.Contains(state->pso) && g_upscalerActive.load(std::memory_order_relaxed) &&
+            !g_optiScalerFailed.load(std::memory_order_relaxed))
+        {
+            // Defer additive BloomComposite until AFTER temporal upscaling (matching official RE4 FSR 2),
+            // so DLSS/FSR2/XeSS receives clean pre-Bloom Linear HDR without jittered bloom shimmer!
+            if (g_postToneMapBypassFrames.load(std::memory_order_acquire) == 0 && state->curTable[0].ptr != 0 &&
+                state->curTable[1].ptr != 0 && state->curCbv[2] != 0)
+            {
+                state->bloomDeferred = true;
+                state->deferredBloomPso = state->pso;
+                state->bloomCbv = state->curCbv;
+                state->bloomTable = state->curTable;
+                static std::atomic_flag loggedBloom {};
+                if (!loggedBloom.test_and_set())
+                    BRIDGE_LOG_INFO("Deferring DMC5 BloomComposite to native display resolution (pre-Bloom HDR)");
+                return;
+            }
+        }
+        else if (g_toneMapPsos.Contains(state->pso) && g_upscalerActive.load(std::memory_order_relaxed) &&
+                 !g_optiScalerFailed.load(std::memory_order_relaxed))
+        {
+            state->sawToneMap = true;
+            // Defer ToneMapping (including Lens Distortion, Chromatic Aberration, Film Grain, Vignette,
+            // Color Grading) until AFTER temporal upscaling so it runs at crisp native display resolution
+            // while DLSS/FSR2/XeSS receives 1:1 aligned pre-ToneMapping Linear HDR + Depth + Motion Vectors!
+            // Snapshot live curCbv/curTable because RE Engine skips redundant SetGraphicsRoot* calls
+            // across passes (e.g. CBV 3 when Bloom is disabled in game settings).
+            if (g_postToneMapBypassFrames.load(std::memory_order_acquire) == 0 && state->curTable[0].ptr != 0 &&
+                state->curTable[1].ptr != 0 && state->curTable[6].ptr != 0 && state->curCbv[4] != 0 &&
+                state->curCbv[5] != 0)
+            {
+                state->toneMapDeferred = true;
+                state->deferredToneMapPso = state->pso;
+                state->tmCbv = state->curCbv;
+                state->tmTable = state->curTable;
+                static std::atomic_flag loggedTm {};
+                if (!loggedTm.test_and_set())
+                    BRIDGE_LOG_INFO(
+                        "Deferring DMC5 ToneMapping to native display resolution (preserving Lens Distortion)");
+                return;
+            }
+        }
+        else if (g_fxaaPsos.Contains(state->pso) && g_upscalerActive.load(std::memory_order_relaxed) &&
+                 !g_optiScalerFailed.load(std::memory_order_relaxed))
         {
             // Bypass post-ToneMapping FXAA so DLSS/FSR2/XeSS receives clean un-blurred sub-pixel jittered color.
             state->fxaaSkipped = true;
@@ -845,10 +1275,43 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT ver
                 BRIDGE_LOG_INFO("Bypassing DMC5 post-ToneMapping FXAA pass before OptiScaler");
             return;
         }
-        if (state->pso != nullptr && state->pso == g_upscalePso.load(std::memory_order_relaxed))
+        else if (state->sawToneMap && !g_upscalePsos.Contains(state->pso))
         {
-            const bool useAltColor = state->fxaaSkipped;
+            // An intermediate fullscreen pass ran between ToneMapping and CopyImageWithDepth
+            // (e.g. ESC pause-menu background blur/darken pass). Keep Bloom & ToneMapping in-place while active.
+            state->sawPostToneMapPass = true;
+            g_postToneMapBypassFrames.store(4, std::memory_order_release);
+            static std::atomic_flag loggedInter {};
+            if (!loggedInter.test_and_set())
+                BRIDGE_LOG_INFO("Detected post-ToneMapping intermediate pass (%p, e.g. pause menu blur); "
+                                "keeping ToneMapping in-place while active",
+                                state->pso);
+        }
+        if (g_upscalePsos.Contains(state->pso))
+        {
+            const bool fxaaSkipped = state->fxaaSkipped;
+            const bool bloomDeferred = state->bloomDeferred;
+            const bool toneMapDeferred = state->toneMapDeferred;
+            const bool sawPostTm = state->sawPostToneMapPass;
+            ID3D12PipelineState* bloomPso = state->deferredBloomPso;
+            ID3D12PipelineState* toneMapPso = state->deferredToneMapPso;
             state->fxaaSkipped = false;
+            state->bloomDeferred = false;
+            state->toneMapDeferred = false;
+            state->sawToneMap = false;
+            state->sawPostToneMapPass = false;
+            state->deferredBloomPso = nullptr;
+            state->deferredToneMapPso = nullptr;
+
+            if (!sawPostTm)
+            {
+                uint32_t cur = g_postToneMapBypassFrames.load(std::memory_order_relaxed);
+                while (cur > 0 && !g_postToneMapBypassFrames.compare_exchange_weak(
+                                      cur, cur - 1, std::memory_order_release, std::memory_order_relaxed))
+                {
+                }
+            }
+
             Dmc5FrameEntry entry {};
             bool haveEntry = false;
             {
@@ -861,24 +1324,49 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT ver
                 }
             }
 
-            if (haveEntry && useAltColor && entry.altColor)
-                entry.snap.color = entry.altColor;
-
             if (haveEntry && entry.snap.color && entry.snap.output && entry.snap.depth && entry.snap.motion)
             {
                 ComPtr<ID3D12Device> device;
                 if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device))) && device)
                 {
+                    D3D12_CPU_DESCRIPTOR_HANDLE nativeTmRtv {};
+                    D3D12_CPU_DESCRIPTOR_HANDLE upscaledHdrRtv {};
+                    ID3D12Resource* prevCleanHdr = nullptr;
+                    ID3D12Resource* upscaledHdr =
+                        (toneMapDeferred && toneMapPso != nullptr)
+                            ? EnsureUpscaledHdr(device.Get(), entry.snap.displayWidth, entry.snap.displayHeight,
+                                                nativeTmRtv, upscaledHdrRtv, prevCleanHdr)
+                            : nullptr;
+                    const bool runNativeToneMap =
+                        (upscaledHdr != nullptr && nativeTmRtv.ptr != 0 && upscaledHdrRtv.ptr != 0);
+                    ComPtr<ID3D12Resource> finalOutput = entry.snap.output;
+
+                    if (runNativeToneMap)
+                    {
+                        // Pre-ToneMapping Linear HDR (Res 55) is pingPong^1 when FXAA is off,
+                        // or pingPong when FXAA is on (since both ToneMapping and FXAA were skipped).
+                        if (!fxaaSkipped && entry.altColor)
+                            entry.snap.color = entry.altColor;
+                        entry.snap.output = upscaledHdr;
+                    }
+                    else if (fxaaSkipped && entry.altColor)
+                    {
+                        entry.snap.color = entry.altColor;
+                    }
+
                     g_inBridgeEval = true;
 
-                    // Transition Output (Res 266) from RENDER_TARGET -> UNORDERED_ACCESS for OptiScaler
-                    D3D12_RESOURCE_BARRIER toUav {};
-                    toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    toUav.Transition.pResource = entry.snap.output.Get();
-                    toUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                    toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    list->ResourceBarrier(1, &toUav);
+                    if (!runNativeToneMap)
+                    {
+                        // Legacy fallback path: transition final output RT -> UAV for OptiScaler
+                        D3D12_RESOURCE_BARRIER toUav {};
+                        toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        toUav.Transition.pResource = entry.snap.output.Get();
+                        toUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        list->ResourceBarrier(1, &toUav);
+                    }
 
                     ID3D12Resource* rawVel = entry.snap.motion.Get();
                     ID3D12Resource* convVel = bridge::mv::ConvertVelocityToR16G16Float(
@@ -896,8 +1384,9 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT ver
                         const auto dd = entry.snap.depth->GetDesc();
                         const auto vd = rawVel->GetDesc();
                         const auto cvd = entry.snap.motion->GetDesc();
-                        BRIDGE_LOG_INFO("DMC5 Upscale->FSR2 resources: Color=%llux%u(fmt=%d) Output=%llux%u(fmt=%d) "
+                        BRIDGE_LOG_INFO("DMC5 Upscale->FSR2 (%s): Color=%llux%u(fmt=%d) Output=%llux%u(fmt=%d) "
                                         "Depth=%llux%u(fmt=%d) RawVel=%llux%u(fmt=%d) ConvVel=%llux%u(fmt=%d)",
+                                        runNativeToneMap ? "pre-ToneMapping HDR" : "post-ToneMapping",
                                         static_cast<unsigned long long>(cd.Width), cd.Height,
                                         static_cast<int>(cd.Format), static_cast<unsigned long long>(od.Width),
                                         od.Height, static_cast<int>(od.Format),
@@ -919,14 +1408,167 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT ver
 
                     const bool ok = bridge::fsr2::Dispatch(device.Get(), list, entry.snap);
 
-                    // Restore Output back to RENDER_TARGET so DMC5's next barrier (RENDER_TARGET -> SRV) matches!
-                    D3D12_RESOURCE_BARRIER toRtv {};
-                    toRtv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    toRtv.Transition.pResource = entry.snap.output.Get();
-                    toRtv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    toRtv.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    toRtv.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                    list->ResourceBarrier(1, &toRtv);
+                    if (ok && runNativeToneMap && PatchTable0Slot10Srv(device.Get(), state, state->tmTable[0], upscaledHdr))
+                    {
+                        if (state->heapCount > 0)
+                            o_SetDescriptorHeaps(list, state->heapCount, state->heaps.data());
+                        if (state->graphicsRootSig != nullptr && o_SetGraphicsRootSignature != nullptr)
+                            o_SetGraphicsRootSignature(list, state->graphicsRootSig);
+
+                        const D3D12_VIEWPORT vp {
+                            0.0f,
+                            0.0f,
+                            static_cast<float>(entry.snap.displayWidth),
+                            static_cast<float>(entry.snap.displayHeight),
+                            0.0f,
+                            1.0f,
+                        };
+                        const D3D12_RECT sc {
+                            0,
+                            0,
+                            static_cast<LONG>(entry.snap.displayWidth),
+                            static_cast<LONG>(entry.snap.displayHeight),
+                        };
+                        list->RSSetViewports(1, &vp);
+                        list->RSSetScissorRects(1, &sc);
+                        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+                        if (bloomDeferred && bloomPso != nullptr)
+                        {
+                            // Snapshot the clean, temporally stabilized pre-Bloom HDR for next frame's
+                            // BloomExtract (prevents bloom feedback while eliminating jittered specular flicker).
+                            if (prevCleanHdr != nullptr)
+                            {
+                                D3D12_RESOURCE_BARRIER preCopy[2] {};
+                                preCopy[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                preCopy[0].Transition.pResource = upscaledHdr;
+                                preCopy[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                preCopy[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                                preCopy[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                preCopy[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                preCopy[1].Transition.pResource = prevCleanHdr;
+                                preCopy[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                preCopy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                                preCopy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                                list->ResourceBarrier(2, preCopy);
+
+                                list->CopyResource(prevCleanHdr, upscaledHdr);
+
+                                D3D12_RESOURCE_BARRIER postCopy[2] {};
+                                postCopy[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                postCopy[0].Transition.pResource = upscaledHdr;
+                                postCopy[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                postCopy[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                                postCopy[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                                postCopy[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                postCopy[1].Transition.pResource = prevCleanHdr;
+                                postCopy[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                postCopy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                                postCopy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                                list->ResourceBarrier(2, postCopy);
+
+                                g_prevCleanHdrValid.store(!entry.snap.reset, std::memory_order_release);
+                            }
+                            else
+                            {
+                                D3D12_RESOURCE_BARRIER hdrToRt {};
+                                hdrToRt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                hdrToRt.Transition.pResource = upscaledHdr;
+                                hdrToRt.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                hdrToRt.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                                hdrToRt.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                                list->ResourceBarrier(1, &hdrToRt);
+                            }
+
+                            list->OMSetRenderTargets(1, &upscaledHdrRtv, FALSE, nullptr);
+                            o_SetPipelineState(list, bloomPso);
+                            o_SetGraphicsRootConstantBufferView(list, 2, state->bloomCbv[2]);
+                            if (state->bloomCbv[3] != 0)
+                                o_SetGraphicsRootConstantBufferView(list, 3, state->bloomCbv[3]);
+                            if (state->bloomCbv[4] != 0)
+                                o_SetGraphicsRootConstantBufferView(list, 4, state->bloomCbv[4]);
+                            o_SetGraphicsRootDescriptorTable(list, 0, state->bloomTable[0]);
+                            o_SetGraphicsRootDescriptorTable(list, 1, state->bloomTable[1]);
+                            o_DrawInstanced(list, 3, 1, 0, 0);
+
+                            D3D12_RESOURCE_BARRIER hdrToSrv {};
+                            hdrToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            hdrToSrv.Transition.pResource = upscaledHdr;
+                            hdrToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            hdrToSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                            hdrToSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                            list->ResourceBarrier(1, &hdrToSrv);
+                        }
+                        else
+                        {
+                            // Transition upscaled HDR scratch target UAV -> SRV for native-res ToneMapping
+                            D3D12_RESOURCE_BARRIER hdrToSrv {};
+                            hdrToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            hdrToSrv.Transition.pResource = upscaledHdr;
+                            hdrToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            hdrToSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                            hdrToSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                            list->ResourceBarrier(1, &hdrToSrv);
+                        }
+
+                        o_SetPipelineState(list, toneMapPso);
+
+                        // Explicitly bind finalOutput (Res 970) as RTV (with no DSV, matching PSO 1047's
+                        // DXGI_FORMAT_UNKNOWN) for native-resolution ToneMapping.
+                        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc {};
+                        rtvDesc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+                        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                        device->CreateRenderTargetView(finalOutput.Get(), &rtvDesc, nativeTmRtv);
+                        list->OMSetRenderTargets(1, &nativeTmRtv, FALSE, nullptr);
+
+                        const D3D12_GPU_VIRTUAL_ADDRESS postSceneCbv =
+                            (state->copyCbv2 != 0) ? state->copyCbv2 : state->tmCbv[2];
+                        o_SetGraphicsRootConstantBufferView(list, 8, postSceneCbv);
+                        o_SetGraphicsRootConstantBufferView(list, 9, state->tmCbv[9]);
+                        o_SetGraphicsRootDescriptorTable(list, 6, state->tmTable[6]);
+                        o_SetGraphicsRootConstantBufferView(list, 2, postSceneCbv);
+                        if (state->tmCbv[3] != 0)
+                            o_SetGraphicsRootConstantBufferView(list, 3, state->tmCbv[3]);
+                        o_SetGraphicsRootConstantBufferView(list, 4, state->tmCbv[4]);
+                        o_SetGraphicsRootConstantBufferView(list, 5, state->tmCbv[5]);
+                        o_SetGraphicsRootDescriptorTable(list, 0, state->tmTable[0]);
+                        o_SetGraphicsRootDescriptorTable(list, 1, state->tmTable[1]);
+
+                        // Draw native-resolution ToneMapping (with Lens Distortion, CA, Film Grain, LUTs)
+                        // directly into Res 970 (displayWidth x displayHeight).
+                        o_DrawInstanced(list, 3, 1, 0, 0);
+
+                        // Transition upscaled HDR scratch target back SRV -> UAV for next frame
+                        D3D12_RESOURCE_BARRIER hdrToUav {};
+                        hdrToUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        hdrToUav.Transition.pResource = upscaledHdr;
+                        hdrToUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        hdrToUav.Transition.StateBefore =
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                        hdrToUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        list->ResourceBarrier(1, &hdrToUav);
+
+                        if (state->pso != nullptr && o_SetPipelineState != nullptr)
+                            o_SetPipelineState(list, state->pso);
+
+                        g_inBridgeEval = false;
+                        return;
+                    }
+
+                    if (!runNativeToneMap)
+                    {
+                        D3D12_RESOURCE_BARRIER toRtv {};
+                        toRtv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        toRtv.Transition.pResource = entry.snap.output.Get();
+                        toRtv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        toRtv.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        toRtv.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        list->ResourceBarrier(1, &toRtv);
+                    }
 
                     if (state->heapCount > 0)
                         o_SetDescriptorHeaps(list, state->heapCount, state->heaps.data());
@@ -937,9 +1579,10 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT ver
 
                     g_inBridgeEval = false;
 
-                    if (ok)
+                    if (ok && !runNativeToneMap)
                         return;
                     g_optiScalerFailed.store(true, std::memory_order_release);
+                    UpdateSceneMipBias(0.0f);
                 }
             }
         }
@@ -958,6 +1601,8 @@ void EnsureCmdListHooked(ID3D12GraphicsCommandList* list)
     o_SetPipelineState = reinterpret_cast<SetPipelineStateFn>(vtbl[25]);
     o_SetDescriptorHeaps = reinterpret_cast<SetDescriptorHeapsFn>(vtbl[28]);
     o_SetGraphicsRootSignature = reinterpret_cast<SetGraphicsRootSignatureFn>(vtbl[30]);
+    o_SetGraphicsRootDescriptorTable = reinterpret_cast<SetGraphicsRootDescriptorTableFn>(vtbl[32]);
+    o_SetGraphicsRootConstantBufferView = reinterpret_cast<SetGraphicsRootConstantBufferViewFn>(vtbl[38]);
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
@@ -966,6 +1611,8 @@ void EnsureCmdListHooked(ID3D12GraphicsCommandList* list)
     DetourAttach(reinterpret_cast<PVOID*>(&o_SetPipelineState), hkSetPipelineState);
     DetourAttach(reinterpret_cast<PVOID*>(&o_SetDescriptorHeaps), hkSetDescriptorHeaps);
     DetourAttach(reinterpret_cast<PVOID*>(&o_SetGraphicsRootSignature), hkSetGraphicsRootSignature);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_SetGraphicsRootDescriptorTable), hkSetGraphicsRootDescriptorTable);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_SetGraphicsRootConstantBufferView), hkSetGraphicsRootConstantBufferView);
     if (DetourTransactionCommit() == NO_ERROR)
         BRIDGE_LOG_INFO("Hooked DMC5 ID3D12GraphicsCommandList vtable");
     else
@@ -980,7 +1627,8 @@ HRESULT STDMETHODCALLTYPE hkCreatePipelineState(ID3D12Device2* dev, const D3D12_
     {
         D3D12_SHADER_BYTECODE vs {}, ps {};
         D3D12_RT_FORMAT_ARRAY rtv {};
-        if (ParseGraphicsStreamPS(desc, vs, ps, rtv) && rtv.NumRenderTargets == 1 &&
+        D3D12_BLEND_DESC blend {};
+        if (ParseGraphicsStreamPS(desc, vs, ps, rtv, blend) && rtv.NumRenderTargets == 1 &&
             rtv.RTFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT && ps.pShaderBytecode != nullptr)
         {
             const auto* b = static_cast<const uint8_t*>(ps.pShaderBytecode);
@@ -994,7 +1642,7 @@ HRESULT STDMETHODCALLTYPE hkCreatePipelineState(ID3D12Device2* dev, const D3D12_
                     static_cast<IUnknown*>(*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&pso));
                 if (pso)
                 {
-                    g_upscalePso.store(pso.Get(), std::memory_order_release);
+                    g_upscalePsos.Add(pso.Get());
                     BRIDGE_LOG_INFO("Recognized DMC5 CopyImageWithDepth PSO (%p)", pso.Get());
                 }
             }
@@ -1008,7 +1656,7 @@ HRESULT STDMETHODCALLTYPE hkCreatePipelineState(ID3D12Device2* dev, const D3D12_
                     static_cast<IUnknown*>(*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&pso));
                 if (pso)
                 {
-                    g_fxaaPso.store(pso.Get(), std::memory_order_release);
+                    g_fxaaPsos.Add(pso.Get());
                     BRIDGE_LOG_INFO("Recognized DMC5 post-ToneMapping FXAA PSO (%p)", pso.Get());
                 }
             }
@@ -1022,8 +1670,37 @@ HRESULT STDMETHODCALLTYPE hkCreatePipelineState(ID3D12Device2* dev, const D3D12_
                     static_cast<IUnknown*>(*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&pso));
                 if (pso)
                 {
-                    g_toneMapPso.store(pso.Get(), std::memory_order_release);
+                    g_toneMapPsos.Add(pso.Get());
                     BRIDGE_LOG_INFO("Recognized DMC5 ToneMapping PSO (%p)", pso.Get());
+                }
+            }
+            else if (vs.BytecodeLength == 736 && ps.BytecodeLength == 3016 && blend.RenderTarget[0].BlendEnable &&
+                     blend.RenderTarget[0].SrcBlend == D3D12_BLEND_ONE &&
+                     blend.RenderTarget[0].DestBlend == D3D12_BLEND_ONE && std::memcmp(b, "DXBC", 4) == 0)
+            {
+                ComPtr<ID3D12PipelineState> pso;
+                if (riid == __uuidof(ID3D12PipelineState))
+                    pso = static_cast<ID3D12PipelineState*>(*ppPipelineState);
+                else
+                    static_cast<IUnknown*>(*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&pso));
+                if (pso)
+                {
+                    g_bloomCompositePsos.Add(pso.Get());
+                    BRIDGE_LOG_INFO("Recognized DMC5 BloomComposite PSO (%p)", pso.Get());
+                }
+            }
+            else if (vs.BytecodeLength == 736 && ps.BytecodeLength == 4340 && !blend.RenderTarget[0].BlendEnable &&
+                     std::memcmp(b, "DXBC", 4) == 0)
+            {
+                ComPtr<ID3D12PipelineState> pso;
+                if (riid == __uuidof(ID3D12PipelineState))
+                    pso = static_cast<ID3D12PipelineState*>(*ppPipelineState);
+                else
+                    static_cast<IUnknown*>(*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&pso));
+                if (pso)
+                {
+                    g_bloomExtractPsos.Add(pso.Get());
+                    BRIDGE_LOG_INFO("Recognized DMC5 BloomExtract PSO (%p)", pso.Get());
                 }
             }
         }
@@ -1056,6 +1733,9 @@ void EnsureDeviceHooked(ID3D12Device* dev)
 
     auto** vtbl = *reinterpret_cast<void***>(dev);
     o_CreateCommandList = reinterpret_cast<CreateCommandListFn>(vtbl[12]);
+    o_CreateSampler = reinterpret_cast<CreateSamplerFn>(vtbl[22]);
+    o_CopyDescriptors = reinterpret_cast<CopyDescriptorsFn>(vtbl[23]);
+    o_CopyDescriptorsSimple = reinterpret_cast<CopyDescriptorsSimpleFn>(vtbl[24]);
 
     ComPtr<ID3D12Device2> dev2;
     if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2)
@@ -1067,6 +1747,9 @@ void EnsureDeviceHooked(ID3D12Device* dev)
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(reinterpret_cast<PVOID*>(&o_CreateCommandList), hkCreateCommandList);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_CreateSampler), hkCreateSampler);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_CopyDescriptors), hkCopyDescriptors);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_CopyDescriptorsSimple), hkCopyDescriptorsSimple);
     if (o_CreatePipelineState != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&o_CreatePipelineState), hkCreatePipelineState);
     if (DetourTransactionCommit() == NO_ERROR)
