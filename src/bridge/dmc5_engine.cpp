@@ -248,10 +248,248 @@ using UpscalePassFn = void(__fastcall*)(uintptr_t renderOutput, uintptr_t render
 using TaaPassFn = void(__fastcall*)(uintptr_t toneMapImpl, uintptr_t renderCtx, uint32_t* pingPongIdx,
                                     uint8_t param4);
 using GetJitterScaleFn = float(__fastcall*)(uintptr_t toneMapComponent);
+using SetImageQualityRateFn = void(__fastcall*)(uintptr_t renderOutput, float rate);
+using DeserializeMsgFn = uint64_t(__fastcall*)(uintptr_t msgResource, uintptr_t streamPtr);
 
 UpscalePassFn g_origUpscalePass = nullptr;
 TaaPassFn g_origTaaPass = nullptr;
 GetJitterScaleFn g_origGetJitterScale = nullptr;
+SetImageQualityRateFn g_origSetImageQualityRate = nullptr;
+DeserializeMsgFn g_origDeserializeMsg = nullptr;
+
+// Optional custom internal resolution scale (0.50..0.99) loaded once from dmc5_fsr2_bridge.ini [Scaling] ImageQualityPercent.
+// 0.0f means automatic standard DLSS/FSR2 preset mapping (60%->58.8%, 70%->66.7%, 80%->76.9%).
+float g_customImageQualityScale = 0.0f;
+
+float LoadCustomImageQualityScale()
+{
+    wchar_t path[MAX_PATH] {};
+    HMODULE selfMod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&LoadCustomImageQualityScale), &selfMod))
+        return 0.0f;
+    const DWORD len = GetModuleFileNameW(selfMod, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH)
+        return 0.0f;
+    wchar_t* slash = wcsrchr(path, L'\\');
+    if (slash == nullptr)
+        return 0.0f;
+    wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - path), L"dmc5_fsr2_bridge.ini");
+    const UINT pct = GetPrivateProfileIntW(L"Scaling", L"ImageQualityPercent", 0, path);
+    if (pct >= 33 && pct <= 99)
+    {
+        BRIDGE_LOG_INFO("Loaded custom DMC5 ImageQualityPercent=%u%% from dmc5_fsr2_bridge.ini", pct);
+        return static_cast<float>(pct) / 100.0f;
+    }
+    return 0.0f;
+}
+
+float MapDmc5ImageQualityRate(float rate)
+{
+    if (!(rate > 0.1f && rate < 0.999f))
+        return rate;
+    if (g_customImageQualityScale >= 0.33f && g_customImageQualityScale <= 0.99f)
+        return g_customImageQualityScale;
+    // Map DMC5's 5 discrete 10% menu slots (<100%) to the 5 standard DLSS/FSR2 quality presets:
+    //   50% -> 33.3% (Ultra Performance, 1/3.0)
+    //   60% -> 50.0% (Performance,       1/2.0)
+    //   70% -> 58.8% (Balanced,          1/1.7)
+    //   80% -> 66.7% (Quality,           1/1.5 -> exact 1280x720 at 1080p)
+    //   90% -> 76.9% (Ultra Quality,     1/1.3)
+    if (std::fabs(rate - 0.50f) < 0.01f)
+        return 1.0f / 3.0f;
+    if (std::fabs(rate - 0.60f) < 0.01f)
+        return 0.50f;
+    if (std::fabs(rate - 0.70f) < 0.01f)
+        return 1.0f / 1.7f;
+    if (std::fabs(rate - 0.80f) < 0.01f)
+        return 1.0f / 1.5f;
+    if (std::fabs(rate - 0.90f) < 0.01f)
+        return 1.0f / 1.3f;
+    return rate;
+}
+
+void __fastcall Hook_SetImageQualityRate(uintptr_t renderOutput, float rate)
+{
+    const float mapped = MapDmc5ImageQualityRate(rate);
+    if (std::fabs(mapped - rate) > 0.0001f)
+    {
+        static float lastLoggedIn = -1.0f;
+        if (std::fabs(rate - lastLoggedIn) > 0.001f)
+        {
+            lastLoggedIn = rate;
+            BRIDGE_LOG_INFO("Mapped DMC5 ImageQualityRate %.0f%% -> %.2f%%", rate * 100.0f, mapped * 100.0f);
+        }
+    }
+    g_origSetImageQualityRate(renderOutput, mapped);
+}
+
+bool LooksLikeCanonicalPtr(uintptr_t p);
+
+bool LooksLikeWStrPtr(uintptr_t p)
+{
+    return p >= 0x10000ull && p <= 0x00007FFFFFFFFFFFull && (p & 1ull) == 0;
+}
+
+bool GuidMatches(uintptr_t entry, uint32_t g0, uint32_t g1, uint32_t g2, uint32_t g3)
+{
+    const auto* g = reinterpret_cast<const uint32_t*>(entry);
+    return g[0] == g0 && g[1] == g1 && g[2] == g2 && g[3] == g3;
+}
+
+const wchar_t* LocalizedPresetLabel(int32_t langId, int32_t presetIdx)
+{
+    // RE Engine via::Language enum:
+    //   0=JP, 1=EN, 2=FR, 3=IT, 4=DE, 5=ES, 6=RU, 7=PL, 9=PT, 10=PT-BR, 11=KO, 12=ZH-TW, 13=ZH-CN
+    static constexpr const wchar_t* kEn[5] = {
+        L"Ultra Performance", L"Performance", L"Balanced", L"Quality", L"Ultra Quality",
+    };
+    static constexpr const wchar_t* kPt[5] = {
+        L"Desempenho Ultra", L"Desempenho", L"Equilibrado", L"Qualidade", L"Qualidade Ultra",
+    };
+    static constexpr const wchar_t* kEs[5] = {
+        L"Rendimiento Ultra", L"Rendimiento", L"Equilibrado", L"Calidad", L"Calidad Ultra",
+    };
+    static constexpr const wchar_t* kFr[5] = {
+        L"Ultra Performance", L"Performance", L"\u00C9quilibr\u00E9", L"Qualit\u00E9", L"Ultra Qualit\u00E9",
+    };
+    static constexpr const wchar_t* kIt[5] = {
+        L"Prestazioni Ultra", L"Prestazioni", L"Bilanciato", L"Qualit\u00E0", L"Qualit\u00E0 Ultra",
+    };
+    static constexpr const wchar_t* kDe[5] = {
+        L"Ultra-Leistung", L"Leistung", L"Ausgeglichen", L"Qualit\u00E4t", L"Ultra-Qualit\u00E4t",
+    };
+    static constexpr const wchar_t* kRu[5] = {
+        L"\u0423\u043B\u044C\u0442\u0440\u0430\u043F\u0440\u043E\u0438\u0437\u0432.",
+        L"\u041F\u0440\u043E\u0438\u0437\u0432\u043E\u0434\u0438\u0442.",
+        L"\u0411\u0430\u043B\u0430\u043D\u0441",
+        L"\u041A\u0430\u0447\u0435\u0441\u0442\u0432\u043E",
+        L"\u0423\u043B\u044C\u0442\u0440\u0430\u043A\u0430\u0447\u0435\u0441\u0442\u0432\u043E",
+    };
+    static constexpr const wchar_t* kPl[5] = {
+        L"Ultra wydajno\u015B\u0107", L"Wydajno\u015B\u0107", L"Zr\u00F3wnowa\u017Cony", L"Jako\u015B\u0107",
+        L"Ultra jako\u015B\u0107",
+    };
+    static constexpr const wchar_t* kJp[5] = {
+        L"\u30A6\u30EB\u30C8\u30E9\u30D1\u30D5\u30A9\u30FC\u30DE\u30F3\u30B9",
+        L"\u30D1\u30D5\u30A9\u30FC\u30DE\u30F3\u30B9",
+        L"\u30D0\u30E9\u30F3\u30B9",
+        L"\u30AF\u30AA\u30EA\u30C6\u30A3",
+        L"\u30A6\u30EB\u30C8\u30E9\u30AF\u30AA\u30EA\u30C6\u30A3",
+    };
+    static constexpr const wchar_t* kKo[5] = {
+        L"\uC6B8\uD2B8\uB77C \uC131\uB2A5", L"\uC131\uB2A5", L"\uADE0\uD615", L"\uD488\uC9C8",
+        L"\uC6B8\uD2B8\uB77C \uD488\uC9C8",
+    };
+    static constexpr const wchar_t* kZhTw[5] = {
+        L"\u6975\u81F4\u6548\u80FD", L"\u6548\u80FD", L"\u5E73\u8861", L"\u54C1\u8CEA", L"\u6975\u81F4\u54C1\u8CEA",
+    };
+    static constexpr const wchar_t* kZhCn[5] = {
+        L"\u8D85\u9AD8\u6027\u80FD", L"\u6027\u80FD", L"\u5E73\u8861", L"\u8D28\u91CF", L"\u8D85\u9AD8\u8D28\u91CF",
+    };
+
+    switch (langId)
+    {
+    case 0:
+        return kJp[presetIdx];
+    case 2:
+        return kFr[presetIdx];
+    case 3:
+        return kIt[presetIdx];
+    case 4:
+        return kDe[presetIdx];
+    case 5:
+        return kEs[presetIdx];
+    case 6:
+        return kRu[presetIdx];
+    case 7:
+        return kPl[presetIdx];
+    case 9:
+    case 10:
+        return kPt[presetIdx];
+    case 11:
+        return kKo[presetIdx];
+    case 12:
+        return kZhTw[presetIdx];
+    case 13:
+        return kZhCn[presetIdx];
+    default:
+        return kEn[presetIdx];
+    }
+}
+
+void PatchDmc5MessageTableSafe(uintptr_t msgResource)
+{
+    if (msgResource == 0 || (g_customImageQualityScale >= 0.33f && g_customImageQualityScale <= 0.99f))
+        return;
+
+    __try
+    {
+        const uintptr_t data = *reinterpret_cast<const uintptr_t*>(msgResource + 0x220);
+        if (!LooksLikeCanonicalPtr(data))
+            return;
+        const auto* hdr = reinterpret_cast<const int32_t*>(data);
+        if (hdr[0] != 0x0e || hdr[1] != 0x47534d47)
+            return;
+        const uintptr_t infoPtr = *reinterpret_cast<const uintptr_t*>(data + 0x08);
+        if (!LooksLikeCanonicalPtr(infoPtr))
+            return;
+        const auto* info = reinterpret_cast<const int32_t*>(infoPtr);
+        const int32_t entryCount = info[0];
+        const int32_t langCount = info[2];
+        if (entryCount <= 128 || entryCount > 200000 || langCount <= 0 || langCount > 64)
+            return;
+
+        const auto* entries = reinterpret_cast<const uintptr_t*>(info + 0x0e);
+        // Verify exact DMC5 PC Graphics Options GMSG table (156 entries):
+        //   [113] 50%  = B130D2C1-40E9938D-28AB0497-2315C78C
+        //   [114] 60%  = DE9D2CD2-4C0DAB4F-F839BBB3-2DDA440E
+        //   [115] 70%  = 6CEA903C-4A741FC1-9C9440AD-C2A147D0
+        //   [116] 80%  = 2DDA60CD-44D0E16F-CCE00688-1F517073
+        //   [117] 90%  = F5F36056-434A744E-00BDE3BA-D09382F2
+        //   [128] 200% = 3CBBF269-4509EED7-DA6F01AE-8D13D53F
+        if (!LooksLikeCanonicalPtr(entries[113]) || !LooksLikeCanonicalPtr(entries[114]) ||
+            !LooksLikeCanonicalPtr(entries[115]) || !LooksLikeCanonicalPtr(entries[116]) ||
+            !LooksLikeCanonicalPtr(entries[117]) || !LooksLikeCanonicalPtr(entries[128]))
+            return;
+
+        if (!GuidMatches(entries[113], 0xB130D2C1u, 0x40E9938Du, 0x28AB0497u, 0x2315C78Cu) ||
+            !GuidMatches(entries[114], 0xDE9D2CD2u, 0x4C0DAB4Fu, 0xF839BBB3u, 0x2DDA440Eu) ||
+            !GuidMatches(entries[115], 0x6CEA903Cu, 0x4A741FC1u, 0x9C9440ADu, 0xC2A147D0u) ||
+            !GuidMatches(entries[116], 0x2DDA60CDu, 0x44D0E16Fu, 0xCCE00688u, 0x1F517073u) ||
+            !GuidMatches(entries[117], 0xF5F36056u, 0x434A744Eu, 0x00BDE3BAu, 0xD09382F2u) ||
+            !GuidMatches(entries[128], 0x3CBBF269u, 0x4509EED7u, 0xDA6F01AEu, 0x8D13D53Fu))
+            return;
+
+        const uintptr_t langIdsPtr = *reinterpret_cast<const uintptr_t*>(info + 8);
+        const auto* langIds = LooksLikeCanonicalPtr(langIdsPtr) ? reinterpret_cast<const int32_t*>(langIdsPtr) : nullptr;
+
+        for (int32_t k = 0; k < 5; ++k)
+        {
+            auto** langs = reinterpret_cast<const wchar_t**>(entries[113 + k] + 0x28);
+            for (int32_t l = 0; l < langCount; ++l)
+            {
+                if (LooksLikeWStrPtr(reinterpret_cast<uintptr_t>(langs[l])))
+                {
+                    const int32_t langId = (langIds != nullptr) ? langIds[l] : l;
+                    langs[l] = LocalizedPresetLabel(langId, k);
+                }
+            }
+        }
+        BRIDGE_LOG_INFO("Patched DMC5 ImageQuality GMSG menu labels across %d languages", langCount);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
+uint64_t __fastcall Hook_DeserializeMsg(uintptr_t msgResource, uintptr_t streamPtr)
+{
+    const uint64_t ret = g_origDeserializeMsg(msgResource, streamPtr);
+    if ((ret & 0xFFu) != 0)
+        PatchDmc5MessageTableSafe(msgResource);
+    return ret;
+}
 
 // D3D12 hook typedefs
 using D3D12CreateDeviceFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -874,16 +1112,30 @@ bool InstallEngineHooks()
         0x00, 0x00, 0x00, 0x00, 0x75, 0x49, 0x83, 0xB8, 0x8C, 0x01, 0x00, 0x00, 0x05, 0x74, 0x40, 0x48,
         0x8B, 0x05, -1,   -1,   -1,   -1,   0x48, 0x8B, 0x88, 0xD8, 0x19, 0x00,
     };
+    constexpr std::array<int, 24> kSetImageQualityRateAob {
+        0xF3, 0x0F, 0x10, 0x81, 0xBC, 0x12, 0x00, 0x00, 0x0F, 0x2E, 0xC1, 0x7A, 0x02, 0x74, 0x19, 0xF3,
+        0x0F, 0x11, 0x89, 0xBC, 0x12, 0x00, 0x00, 0xC7,
+    };
+    constexpr std::array<int, 28> kDeserializeMsgAob {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x48, 0x83, 0xEC,
+        0x20, 0x48, 0x8B, 0xF1, 0x48, 0x8B, 0xDA, 0x48, 0x8B, 0x0A, 0x48, 0x8B, 0x01, 0xFF,
+    };
 
     void* upscaleTarget = ScanExecSectionUnique(kUpscaleAob.data(), kUpscaleAob.size(), "UpscalePass");
     void* taaTarget = ScanExecSectionUnique(kTaaPassAob.data(), kTaaPassAob.size(), "TaaPass");
     void* jitterTarget = ScanExecSectionUnique(kGetJitterScaleAob.data(), kGetJitterScaleAob.size(), "GetJitterScale");
+    void* setQualityTarget =
+        ScanExecSectionUnique(kSetImageQualityRateAob.data(), kSetImageQualityRateAob.size(), "SetImageQualityRate");
+    void* deserializeMsgTarget =
+        ScanExecSectionUnique(kDeserializeMsgAob.data(), kDeserializeMsgAob.size(), "DeserializeMsg");
 
     if (upscaleTarget == nullptr)
     {
         BRIDGE_LOG_ERROR("Failed to locate DMC5 UpscalePass hook");
         return false;
     }
+
+    g_customImageQualityScale = LoadCustomImageQualityScale();
 
     LARGE_INTEGER freq {};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0)
@@ -892,6 +1144,8 @@ bool InstallEngineHooks()
     g_origUpscalePass = reinterpret_cast<UpscalePassFn>(upscaleTarget);
     g_origTaaPass = reinterpret_cast<TaaPassFn>(taaTarget);
     g_origGetJitterScale = reinterpret_cast<GetJitterScaleFn>(jitterTarget);
+    g_origSetImageQualityRate = reinterpret_cast<SetImageQualityRateFn>(setQualityTarget);
+    g_origDeserializeMsg = reinterpret_cast<DeserializeMsgFn>(deserializeMsgTarget);
 
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
     if (d3d12Mod == nullptr)
@@ -906,6 +1160,10 @@ bool InstallEngineHooks()
         DetourAttach(reinterpret_cast<PVOID*>(&g_origTaaPass), Hook_TaaPass);
     if (g_origGetJitterScale != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&g_origGetJitterScale), Hook_GetJitterScale);
+    if (g_origSetImageQualityRate != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_origSetImageQualityRate), Hook_SetImageQualityRate);
+    if (g_origDeserializeMsg != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_origDeserializeMsg), Hook_DeserializeMsg);
     if (o_D3D12CreateDevice != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&o_D3D12CreateDevice), hkD3D12CreateDevice);
     if (const auto err = DetourTransactionCommit(); err != NO_ERROR)
@@ -915,8 +1173,10 @@ bool InstallEngineHooks()
     }
 
     g_hooksActive.store(true, std::memory_order_release);
-    BRIDGE_LOG_INFO("Installed DMC5 hooks: UpscalePass=%p, TaaPass=%p, JitterScale=%p, D3D12CreateDevice=%p",
-                    upscaleTarget, taaTarget, jitterTarget, reinterpret_cast<void*>(o_D3D12CreateDevice));
+    BRIDGE_LOG_INFO("Installed DMC5 hooks: UpscalePass=%p, TaaPass=%p, JitterScale=%p, SetImageQuality=%p, "
+                    "DeserializeMsg=%p, D3D12CreateDevice=%p",
+                    upscaleTarget, taaTarget, jitterTarget, setQualityTarget, deserializeMsgTarget,
+                    reinterpret_cast<void*>(o_D3D12CreateDevice));
     return true;
 }
 
