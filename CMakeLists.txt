@@ -113,6 +113,23 @@ set_target_properties(re3_fsr2_bridge PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
+# 2d. re8_fsr2_bridge.dll — Resident Evil Village (RE8) bridge
+# ---------------------------------------------------------------------------
+add_library(re8_fsr2_bridge SHARED
+    src/bridge/log.cpp
+    src/bridge/mv_convert.cpp
+    src/bridge/re8_engine.cpp
+    src/bridge/fsr2_client.cpp
+    src/bridge/re8_dllmain.cpp
+)
+target_include_directories(re8_fsr2_bridge PRIVATE include src/bridge)
+target_link_libraries(re8_fsr2_bridge PRIVATE detours d3d12 dxgi)
+target_compile_options(re8_fsr2_bridge PRIVATE /W4 /EHa)
+set_target_properties(re8_fsr2_bridge PROPERTIES
+    OUTPUT_NAME "re8_fsr2_bridge"
+)
+
+# ---------------------------------------------------------------------------
 # 3. version.dll — Optional standalone loader (when REFramework is not used)
 # ---------------------------------------------------------------------------
 add_library(version_loader SHARED

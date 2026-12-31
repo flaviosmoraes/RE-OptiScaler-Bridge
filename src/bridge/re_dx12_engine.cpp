@@ -539,7 +539,7 @@ const GameProfile& GetRe3Profile()
         L"re3.exe",
         0x30cbe0u,
         0x5E94D10u,
-        0x5DC9068u,
+        0x5E94EC0u,
     };
     return kRe3;
 }

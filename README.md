@@ -1,6 +1,6 @@
-# RE Engine FSR 2 -> OptiScaler Bridge (RE4, RE2 & RE3 Remake)
+# RE Engine FSR 2 -> OptiScaler Bridge (RE4, RE2, RE3 & Village)
 
-Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 4 Remake**, **Resident Evil 2 Remake**, and **Resident Evil 3 Remake** using **official, unmodified [OptiScaler](https://github.com/optiscaler/OptiScaler)** — with a **razor-sharp HUD**, **Linear HDR pre-tonemapping upscaling**, and **virtually zero CPU overhead**.
+Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 4 Remake**, **Resident Evil 2 Remake**, **Resident Evil 3 Remake**, and **Resident Evil Village (RE8)** using **official, unmodified [OptiScaler](https://github.com/optiscaler/OptiScaler)** — with a **razor-sharp HUD**, **Linear HDR pre-tonemapping upscaling**, and **virtually zero CPU overhead**.
 
 ## Highlights
 - **Crisp, untouched HUD/UI:** Upscales *before* ToneMapping and HUD rendering, so menus, subtitles, and post-processing effects render at native display resolution.
@@ -16,13 +16,14 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 4 
 | **Resident Evil 4 Remake** (DX12) | **FSR 2** ON (Quality / Balanced / Performance / Ultra Perf.) | Native FSR 2 pass (Pre-ToneMapping Linear HDR) | Verified |
 | **Resident Evil 2 Remake** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native dormant DLSS pass (Pre-ToneMapping Linear HDR) | Verified |
 | **Resident Evil 3 Remake** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native dormant DLSS pass (Pre-ToneMapping Linear HDR) | Verified |
+| **Resident Evil Village (RE8)** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native FSR 1.0 pass replaced directly (Pre-ToneMapping Linear HDR) | Verified |
 
 ---
 
 ## Requirements
-- **Resident Evil 4 Remake**, **Resident Evil 2 Remake**, or **Resident Evil 3 Remake** (Steam, DirectX 12).
+- **Resident Evil 4 Remake**, **Resident Evil 2 Remake**, **Resident Evil 3 Remake**, or **Resident Evil Village** (Steam, DirectX 12).
 - **Official [OptiScaler](https://github.com/optiscaler/OptiScaler/releases)** (`v0.9.5-final` recommended for best FPS, or [`v10 Nightly`](https://github.com/optiscaler/OptiScaler-nightly/releases) for DLSS Frame Generation).
-- **DLSS DLL (`nvngx_dlss.dll`):** OptiScaler does **not** bundle NVIDIA's DLSS DLL. To use DLSS, download `nvngx_dlss.dll` (e.g., from TechPowerUp or another DLSS game) and place it next to `re4.exe` / `re2.exe` / `re3.exe`.  
+- **DLSS DLL (`nvngx_dlss.dll`):** OptiScaler does **not** bundle NVIDIA's DLSS DLL. To use DLSS, download `nvngx_dlss.dll` (e.g., from TechPowerUp or another DLSS game) and place it next to `re4.exe` / `re2.exe` / `re3.exe` / `re8.exe`.  
   *(For DLSS Frame Generation on OptiScaler v10 Nightly, also run `OptiScaler/Streamlined_fetcher_windows.bat` and place `nvngx_dlssg.dll` next to the game executable.)*
 
 ---
@@ -47,23 +48,24 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 4 
 
 ---
 
-## Installation — Resident Evil 2 & Resident Evil 3 Remake (DX12)
+## Installation — Resident Evil 2, Resident Evil 3 & Resident Evil Village (DX12)
 
 ### Option A — Standalone (Recommended)
 1. Install official **OptiScaler** into your game folder as **`dxgi.dll`** and configure `OptiScaler.ini`:
    - `OverlayMenu=true`
    - `Dx12Upscaler=dlss` *(or `xess` / `fsr31`)*
    - **`ManualInputPolling=true`** *(under `[Hotfix]` — required on OptiScaler `v0.9.5-final` so `Insert` opens the menu; not needed on `v10 Nightly`)*
-2. Download the Standalone zip for your game from Releases and extract all 3 files next to `re2.exe` or `re3.exe`:
+2. Download the Standalone zip for your game from Releases and extract all 3 files next to `re2.exe`, `re3.exe`, or `re8.exe`:
    - **RE2 (`RE2-FSR2-OptiScaler-Bridge-Standalone.zip`):** `ffx_fsr2_api_x64.dll`, `re2_fsr2_bridge.dll`, `version.dll`
    - **RE3 (`RE3-FSR2-OptiScaler-Bridge-Standalone.zip`):** `ffx_fsr2_api_x64.dll`, `re3_fsr2_bridge.dll`, `version.dll`
+   - **RE8 (`RE8-FSR2-OptiScaler-Bridge-Standalone.zip`):** `ffx_fsr2_api_x64.dll`, `re8_fsr2_bridge.dll`, `version.dll`
 3. Launch the game and turn **FSR 1.0** ON in Graphics settings (Quality, Balanced, Performance, or Ultra Quality). Press **Insert** to open the OptiScaler menu.
 
 ### Option B — REFramework Plugin
 1. Install official **OptiScaler** (`dxgi.dll`) with the `OptiScaler.ini` settings above, plus **REFramework Nightly** (`dinput8.dll`) in your game folder.
-2. Download the REFramework zip for your game (`RE2-FSR2-OptiScaler-Bridge-REFramework.zip` or `RE3-FSR2-OptiScaler-Bridge-REFramework.zip`) from Releases and extract it into the game root folder:
+2. Download the REFramework zip for your game (`RE2` / `RE3` / `RE8`) from Releases and extract it into the game root folder:
    - `ffx_fsr2_api_x64.dll` -> game root folder
-   - `reframework\plugins\re2_fsr2_bridge.dll` (or `re3_fsr2_bridge.dll`) -> REFramework plugins folder
+   - `reframework\plugins\re2_fsr2_bridge.dll` (or `re3_fsr2_bridge.dll` / `re8_fsr2_bridge.dll`) -> REFramework plugins folder
 3. Launch the game and turn **FSR 1.0** ON in Graphics settings.
 
 > **Tip:** Both REFramework and OptiScaler use the `Insert` key by default. You can rebind either menu key in their settings.
@@ -74,6 +76,7 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 4 
 - **RE4 Remake:** Standalone + OptiScaler `v0.9.5-final` (DLSS) & `v10 Nightly` (DLSS + DLSS FG), REFramework plugin, and Standalone side-by-side with REFramework.
 - **RE2 Remake (DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS + FSR/XeSS FG) & `v10 Nightly` (DLSS + DLSS FG).
 - **RE3 Remake (DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS).
+- **RE Village (RE8, DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS).
 
 ---
 
@@ -83,6 +86,7 @@ To generate a diagnostic log in the game folder:
 - **RE4:** Create an empty file named **`re4_fsr2_bridge_log_enable.txt`** next to `re4.exe` (or set `RE4_FSR2_BRIDGE_LOG=1`).
 - **RE2:** Create an empty file named **`re2_fsr2_bridge_log_enable.txt`** next to `re2.exe` (or set `RE2_FSR2_BRIDGE_LOG=1`).
 - **RE3:** Create an empty file named **`re3_fsr2_bridge_log_enable.txt`** next to `re3.exe` (or set `RE3_FSR2_BRIDGE_LOG=1`).
+- **RE8:** Create an empty file named **`re8_fsr2_bridge_log_enable.txt`** next to `re8.exe` (or set `RE8_FSR2_BRIDGE_LOG=1`).
 
 ---
 
@@ -93,12 +97,14 @@ All supported games compile their upscaling pipelines directly into the game exe
 
 - **RE4 Remake** already has a native FSR 2 pass; the bridge hooks it directly and forwards its live D3D12 textures and camera parameters to official OptiScaler via `ffx_fsr2_api_x64.dll`.
 - **RE2 & RE3 Remake** only expose FSR 1.0 in the menu, but retain a dormant pre-ToneMapping Linear HDR DLSS path in the engine. Both share a common `re_dx12` bridge core (`GameProfile`) that activates that Linear HDR path, converts and unjitters the velocity buffer on the GPU (`R16G16B16A16_SNORM -> R16G16_FLOAT`), expands camera jitter to the full `[-0.5, +0.5]` pixel Halton(2, 3) range, fixes two dormant engine bugs, and exposes standard FSR 2 inputs to official OptiScaler.
+- **RE Village (RE8)** already places its native FSR 1.0 pass (EASU + RCAS) before ToneMapping in Linear HDR (`R11G11B10_FLOAT`). The bridge hooks the EASU/RCAS setup functions, disables native TAA, expands camera jitter to `[-0.5, +0.5]` pixels, unjitters velocity on the GPU, skips the native EASU/RCAS dispatches on `ID3D12GraphicsCommandList::Dispatch`, and evaluates official OptiScaler directly into the Linear HDR output texture.
 
 For full technical walkthroughs, see:
 - [RE4 Architecture & How It Works](docs/ARCHITECTURE.md)
 - [RE4 Engine Internals Reference](docs/RE4_INTERNALS.md)
 - [RE2 & RE3 Remake Architecture & Technical Guide](docs/RE2_ARCHITECTURE.md)
 - [RE2 & RE3 Engine Internals Reference](docs/RE2_RE3_INTERNALS.md)
+- [RE Village (RE8) Engine Internals Reference](docs/RE8_INTERNALS.md)
 
 </details>
 
