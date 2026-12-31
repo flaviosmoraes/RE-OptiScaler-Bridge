@@ -15,7 +15,7 @@ Both games share the exact same `RenderOutput` layout, `SceneInfo` layout, `opco
 |---|---:|---:|---|
 | `bindComputeDevOffset` | `0x30cbd0` | `0x30cbe0` | Offset of cached `ComputeRootSignature` inside `RenderDeviceDX12` (used in `BindComputePipeline` AOB) |
 | `amdVtableRva` | `0x5A49920` | `0x5E94D10` | AMD `VendorExtension` vtable RVA (slot `[28]` / `+0xe0` patched for non-NVIDIA GPUs) |
-| `intelVtableRva` | `0x5A20120` | `0x5DC9068` | Intel `VendorExtension` vtable RVA (slot `[28]` / `+0xe0` patched for non-NVIDIA GPUs) |
+| `intelVtableRva` | `0x5A20120` | `0x5E94EC0` | Intel `VendorExtension` vtable RVA (slot `[28]` / `+0xe0` patched for non-NVIDIA GPUs) |
 
 ---
 
