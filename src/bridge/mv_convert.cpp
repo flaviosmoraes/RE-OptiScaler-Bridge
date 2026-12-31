@@ -205,7 +205,7 @@ bool EnsureDstTextureLocked(ID3D12Device* device, UINT width, UINT height)
 
 ID3D12Resource* ConvertVelocityToR16G16Float(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
                                              ID3D12Resource* srcVelocity, float deltaJitterNdcX,
-                                             float deltaJitterNdcY)
+                                             float deltaJitterNdcY, bool useYZChannels)
 {
     if (device == nullptr || cmdList == nullptr || srcVelocity == nullptr)
         return nullptr;
@@ -227,7 +227,8 @@ ID3D12Resource* ConvertVelocityToR16G16Float(ID3D12Device* device, ID3D12Graphic
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc {};
     srvDesc.Format = srcDesc.Format;
     srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Shader4ComponentMapping = useYZChannels ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 2, 0, 3)
+                                                    : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srvDesc.Texture2D.MipLevels = 1;
     device->CreateShaderResourceView(srcVelocity, &srvDesc, cpuStart);
 
