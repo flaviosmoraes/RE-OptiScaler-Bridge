@@ -3,6 +3,7 @@
 #include "frame_snapshot.h"
 #include "fsr2_client.h"
 #include "log.h"
+#include "mip_bias.h"
 #include "mv_convert.h"
 #include "re4_engine.h"
 
@@ -230,6 +231,7 @@ void HandleEvaluateUpscaler(const DlssEvalParams* params)
     if (!bridge::fsr2::Dispatch(device.Get(), params->cmdList, snap))
     {
         g_optiScalerFailed.store(true, std::memory_order_release);
+        bridge::mip_bias::Reset();
     }
     // Our MV compute pass + OptiScaler/DLSS overwrite the D3D12 ComputeRootSignature and
     // PipelineState on params->cmdList, while opcode 0x1d only restores DescriptorHeaps.
@@ -408,6 +410,7 @@ bool QueueBridgeUpscale(uintptr_t param1, uintptr_t renderCtx, bool preTonemapHd
         return false;
 
     g_upscalerActive.store(true, std::memory_order_release);
+    bridge::mip_bias::Update(meta.renderWidth, meta.displayWidth);
     float dt = 0.0166667f;
     LARGE_INTEGER now {};
     if (g_secondsPerTick > 0.0 && QueryPerformanceCounter(&now))
@@ -451,6 +454,8 @@ void __fastcall Hook_SetDlssMode(uintptr_t renderOutput, uint8_t isUseDlss, uint
         g_originalSetDlssMode(renderOutput, 1, 1);
         return;
     }
+    if (isUseDlss == 0 && g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+        bridge::mip_bias::Reset();
     g_originalSetDlssMode(renderOutput, isUseDlss, isBeforePost);
 }
 
@@ -493,7 +498,8 @@ uint8_t __fastcall Hook_UpscalePass(uintptr_t param1, uintptr_t renderCtx, uint8
         if (QueueBridgeUpscale(param1, renderCtx, false, earlyFlag, pingPongIdx))
             return 1;
     }
-    g_upscalerActive.store(false, std::memory_order_release);
+    if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+        bridge::mip_bias::Reset();
     return g_originalUpscalePass(param1, renderCtx, earlyFlag, pingPongIdx);
 }
 
@@ -694,6 +700,8 @@ bool InstallEngineHooks(const GameProfile& profile)
     const size_t imageSize = nt->OptionalHeader.SizeOfImage;
     PatchVendorVtableSlot(imageBase, imageSize, profile.amdVtableRva, "AMD");
     PatchVendorVtableSlot(imageBase, imageSize, profile.intelVtableRva, "Intel");
+
+    bridge::mip_bias::InstallD3D12DeviceHook();
 
     g_hooksActive.store(true, std::memory_order_release);
     BRIDGE_LOG_INFO("Installed %s hooks: UpscalePass=%p, QueueDlssCmd=%p, NvVendorDispatch=%p, TaaPass=%p, "

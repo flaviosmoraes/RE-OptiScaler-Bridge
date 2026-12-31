@@ -4,6 +4,7 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 2 
 
 ## Highlights
 - **Crisp, untouched HUD/UI:** Upscales *before* ToneMapping and HUD rendering, so menus, subtitles, and post-processing effects render at native display resolution.
+- **Automatic texture Mipmap LOD Bias:** Automatically applies the exact $\log_2(\text{renderWidth}/\text{displayWidth})$ mipmap LOD bias to 3D scene texture samplers in RE2, RE3, RE7, RE8, and DMC5 (RE4 already calculates it natively for FSR 2), keeping textures sharp at any resolution without manual `MipmapBiasOverride` tuning in OptiScaler.
 - **Near-native performance:** Hooks directly into RE Engine's render pipeline with virtually zero CPU overhead compared to the unmodded game.
 - **Works with official OptiScaler:** No custom OptiScaler fork required — drop in official `v0.9.5-final` or `v10 Nightly` (including FSR, XeSS, and DLSS Frame Generation).
 - **Flexible installation:** Works **standalone** (no REFramework needed), as a **REFramework plugin**, or **standalone side-by-side with REFramework**.
@@ -14,10 +15,10 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 2 
 | Game | In-Game Trigger | Pipeline Point | Status |
 |---|---|---|---|
 | **Resident Evil 4 Remake** (DX12) | **FSR 2** ON (Quality / Balanced / Performance / Ultra Perf.) | Native FSR 2 pass (Pre-ToneMapping Linear HDR) | Verified |
-| **Resident Evil 2 Remake** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native dormant DLSS pass (Pre-ToneMapping Linear HDR) | Verified |
-| **Resident Evil 3 Remake** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native dormant DLSS pass (Pre-ToneMapping Linear HDR) | Verified |
-| **Resident Evil 7 Biohazard** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native dormant DLSS pass (Pre-ToneMapping Linear HDR) | Verified |
-| **Resident Evil Village (RE8)** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native FSR 1.0 pass replaced directly (Pre-ToneMapping Linear HDR) | Verified |
+| **Resident Evil 2 Remake** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native dormant DLSS pass (Pre-ToneMapping Linear HDR) + auto MipLODBias | Verified |
+| **Resident Evil 3 Remake** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native dormant DLSS pass (Pre-ToneMapping Linear HDR) + auto MipLODBias | Verified |
+| **Resident Evil 7 Biohazard** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native dormant DLSS pass (Pre-ToneMapping Linear HDR) + auto MipLODBias | Verified |
+| **Resident Evil Village (RE8)** (DX12) | **FSR 1.0** ON (Ultra Quality / Quality / Balanced / Performance) | Native FSR 1.0 pass replaced directly (Pre-ToneMapping Linear HDR) + auto MipLODBias | Verified |
 | **Devil May Cry 5** (DX12) | **Image Quality** `< 100%` (Ultra Perf. / Perf. / Balanced / Quality / Ultra Quality) | Pre-Bloom & Pre-ToneMapping Linear HDR + native-res Bloom/ToneMapping + auto MipLODBias | Verified |
 
 ---
@@ -57,6 +58,7 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 2 
    - `OverlayMenu=true`
    - `Dx12Upscaler=dlss` *(or `xess` / `fsr31`)*
    - **`ManualInputPolling=true`** *(under `[Hotfix]` — required on OptiScaler `v0.9.5-final` so `Insert` opens the menu; not needed on `v10 Nightly`)*
+   - Leave `MipmapBiasOverride=auto` and `MipmapBiasOverrideAll=auto` *(the bridge automatically applies the exact $\log_2(\text{renderWidth}/\text{displayWidth})$ mipmap LOD bias to 3D scene samplers only)*.
 2. Download the Standalone zip for your game from Releases and extract all 3 files next to `re2.exe`, `re3.exe`, `re7.exe`, or `re8.exe`:
    - **RE2 (`RE2-FSR2-OptiScaler-Bridge-Standalone.zip`):** `ffx_fsr2_api_x64.dll`, `re2_fsr2_bridge.dll`, `version.dll`
    - **RE3 (`RE3-FSR2-OptiScaler-Bridge-Standalone.zip`):** `ffx_fsr2_api_x64.dll`, `re3_fsr2_bridge.dll`, `version.dll`
@@ -110,10 +112,10 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 2 
 ## Tested Setups
 - **RE4 Remake:** Standalone + OptiScaler `v0.9.5-final` (DLSS) & `v10 Nightly` (DLSS + DLSS FG), REFramework plugin, and Standalone side-by-side with REFramework.
 - **RE2 Remake (DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS + FSR/XeSS FG) & `v10 Nightly` (DLSS + DLSS FG).
-- **RE3 Remake (DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS).
-- **RE7 Biohazard (DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS).
-- **RE Village (RE8, DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS).
-- **Devil May Cry 5 (DX12):** Standalone + OptiScaler `v10 Nightly` (DLSS Preset K/L, FSR 3.1, XeSS).
+- **RE3 Remake (DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS) & `v10 Nightly` (DLSS + DLSS FG).
+- **RE7 Biohazard (DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS) & `v10 Nightly` (DLSS + DLSS FG).
+- **RE Village (RE8, DX12):** Standalone + OptiScaler `v0.9.5-final` (DLSS) & `v10 Nightly` (DLSS + DLSS FG).
+- **Devil May Cry 5 (DX12):** Standalone + OptiScaler `v10 Nightly` (DLSS Preset K/L + DLSS FG, FSR 3.1, XeSS).
 
 ---
 
@@ -135,8 +137,8 @@ To generate a diagnostic log in the game folder:
 All supported games compile their upscaling pipelines directly into the game executable with no external FSR 2 DLL, so official OptiScaler cannot detect them on its own.
 
 - **RE4 Remake** already has a native FSR 2 pass; the bridge hooks it directly and forwards its live D3D12 textures and camera parameters to official OptiScaler via `ffx_fsr2_api_x64.dll`.
-- **RE2, RE3 & RE7 (DX12 Next-Gen)** only expose FSR 1.0 in the menu, but retain a dormant pre-ToneMapping Linear HDR DLSS path in the engine. All three share a common `re_dx12` bridge core (`GameProfile`) that activates that Linear HDR path, converts and unjitters the velocity buffer on the GPU (`R16G16B16A16_SNORM -> R16G16_FLOAT`), expands camera jitter to the full `[-0.5, +0.5]` pixel Halton(2, 3) range, fixes two dormant engine bugs, and exposes standard FSR 2 inputs to official OptiScaler.
-- **RE Village (RE8)** already places its native FSR 1.0 pass (EASU + RCAS) before ToneMapping in Linear HDR (`R11G11B10_FLOAT`). The bridge hooks the EASU/RCAS setup functions, disables native TAA, expands camera jitter to `[-0.5, +0.5]` pixels, unjitters velocity on the GPU, skips the native EASU/RCAS dispatches on `ID3D12GraphicsCommandList::Dispatch`, and evaluates official OptiScaler directly into the Linear HDR output texture.
+- **RE2, RE3 & RE7 (DX12 Next-Gen)** only expose FSR 1.0 in the menu, but retain a dormant pre-ToneMapping Linear HDR DLSS path in the engine. All three share a common `re_dx12` bridge core (`GameProfile`) that activates that Linear HDR path, converts and unjitters the velocity buffer on the GPU (`R16G16B16A16_SNORM -> R16G16_FLOAT`), expands camera jitter to the full `[-0.5, +0.5]` pixel Halton(2, 3) range, fixes two dormant engine bugs, applies automatic $\log_2(\text{rw}/\text{dw})$ texture MipLODBias to 3D scene samplers, and exposes standard FSR 2 inputs to official OptiScaler.
+- **RE Village (RE8)** already places its native FSR 1.0 pass (EASU + RCAS) before ToneMapping in Linear HDR (`R11G11B10_FLOAT`). The bridge hooks the EASU/RCAS setup functions, disables native TAA, expands camera jitter to `[-0.5, +0.5]` pixels, unjitters velocity on the GPU, skips the native EASU/RCAS dispatches on `ID3D12GraphicsCommandList::Dispatch`, applies automatic $\log_2(\text{rw}/\text{dw})$ texture MipLODBias to 3D scene samplers, and evaluates official OptiScaler directly into the Linear HDR output texture.
 - **Devil May Cry 5 (DX12)** has no native FSR/DLSS pass and runs Bloom, ToneMapping (with Lens Distortion), and FXAA at internal resolution before a final bilinear `CopyImageWithDepth` upscale. The bridge disables native TAA and post-ToneMapping FXAA, expands camera jitter to `[-0.5, +0.5]` pixels, converts and unjitters `.yz` velocity channels on the GPU via hardware SRV swizzle, defers both `BloomComposite` and `ToneMapping` to run at native display resolution *after* OptiScaler (preserving 100% of Lens Distortion, Chromatic Aberration, Film Grain, and Color Grading), feeds temporally stabilized clean HDR into `BloomExtract` to eliminate bloom flicker, applies automatic $\log_2(\text{rw}/\text{dw})$ texture MipLODBias to 3D scene samplers, and maps/localizes the `50%..90%` Image Quality slots to standard upscaler presets across all 12 game languages.
 
 For full technical walkthroughs, see:

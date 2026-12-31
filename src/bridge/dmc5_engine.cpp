@@ -3,6 +3,7 @@
 #include "frame_snapshot.h"
 #include "fsr2_client.h"
 #include "log.h"
+#include "mip_bias.h"
 #include "mv_convert.h"
 
 #include <d3d12.h>
@@ -324,30 +325,6 @@ ID3D12Resource* EnsureUpscaledHdr(ID3D12Device* dev, UINT width, UINT height,
     return nullptr;
 }
 
-// Automatic texture mipmap LOD bias (official DLSS/FSR2 formula: log2(renderWidth / displayWidth)).
-// Tracks 3D scene texture samplers created via ID3D12Device::CreateSampler and updates them in-place
-// only when render/display resolution changes (zero per-frame overhead).
-struct TrackedSampler
-{
-    ID3D12Device* dev = nullptr;
-    D3D12_SAMPLER_DESC origDesc {};
-    D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle {};
-};
-
-std::mutex g_samplerMutex;
-std::vector<TrackedSampler> g_trackedSamplers;
-std::atomic<float> g_appliedMipBias { 0.0f };
-
-bool IsSceneTextureSampler(const D3D12_SAMPLER_DESC& d)
-{
-    if (d.Filter == D3D12_FILTER_ANISOTROPIC)
-        return true;
-    if (d.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR && d.AddressU != D3D12_TEXTURE_ADDRESS_MODE_CLAMP &&
-        d.AddressV != D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
-        return true;
-    return false;
-}
-
 // DXBC container digest for DMC5 CopyImageWithDepth PS (2184 bytes).
 constexpr std::array<uint8_t, 16> kCopyImageWithDepthPsDigest {
     0xb9, 0x8b, 0xdf, 0x35, 0x29, 0x16, 0xbc, 0x8d, 0xf1, 0x70, 0x00, 0x1d, 0xec, 0x32, 0xf1, 0x85,
@@ -652,13 +629,6 @@ using CreatePipelineStateFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const 
                                                           REFIID, void**);
 using CreateCommandListFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE,
                                                         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
-using CreateSamplerFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_SAMPLER_DESC*,
-                                                 D3D12_CPU_DESCRIPTOR_HANDLE);
-using CopyDescriptorsFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
-                                                   UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
-                                                   D3D12_DESCRIPTOR_HEAP_TYPE);
-using CopyDescriptorsSimpleFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE,
-                                                         D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE);
 using ResetFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
 using DrawInstancedFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, UINT);
 using SetPipelineStateFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
@@ -672,9 +642,6 @@ using SetGraphicsRootConstantBufferViewFn = void(STDMETHODCALLTYPE*)(ID3D12Graph
 D3D12CreateDeviceFn o_D3D12CreateDevice = nullptr;
 CreatePipelineStateFn o_CreatePipelineState = nullptr;
 CreateCommandListFn o_CreateCommandList = nullptr;
-CreateSamplerFn o_CreateSampler = nullptr;
-CopyDescriptorsFn o_CopyDescriptors = nullptr;
-CopyDescriptorsSimpleFn o_CopyDescriptorsSimple = nullptr;
 ResetFn o_Reset = nullptr;
 DrawInstancedFn o_DrawInstanced = nullptr;
 SetPipelineStateFn o_SetPipelineState = nullptr;
@@ -682,136 +649,6 @@ SetDescriptorHeapsFn o_SetDescriptorHeaps = nullptr;
 SetGraphicsRootSignatureFn o_SetGraphicsRootSignature = nullptr;
 SetGraphicsRootDescriptorTableFn o_SetGraphicsRootDescriptorTable = nullptr;
 SetGraphicsRootConstantBufferViewFn o_SetGraphicsRootConstantBufferView = nullptr;
-
-void UpdateSceneMipBias(float desiredBias)
-{
-    if (o_CreateSampler == nullptr)
-        return;
-    // Lock-free fast path: skip mutex completely on steady-state frames
-    if (std::fabs(desiredBias - g_appliedMipBias.load(std::memory_order_relaxed)) < 0.001f)
-        return;
-
-    std::lock_guard lock(g_samplerMutex);
-    if (std::fabs(desiredBias - g_appliedMipBias.load(std::memory_order_relaxed)) < 0.001f)
-        return;
-    g_appliedMipBias.store(desiredBias, std::memory_order_release);
-    for (const auto& entry : g_trackedSamplers)
-    {
-        if (entry.dev == nullptr)
-            continue;
-        D3D12_SAMPLER_DESC d = entry.origDesc;
-        d.MipLODBias = std::clamp(entry.origDesc.MipLODBias + desiredBias, -16.0f, 15.99f);
-        o_CreateSampler(entry.dev, &d, entry.cpuHandle);
-    }
-    BRIDGE_LOG_INFO("Updated DMC5 automatic texture MipLODBias to %.3f across %zu scene samplers", desiredBias,
-                    g_trackedSamplers.size());
-}
-
-void TrackSamplerHandleLocked(ID3D12Device* dev, const D3D12_SAMPLER_DESC& origDesc,
-                              D3D12_CPU_DESCRIPTOR_HANDLE handle)
-{
-    for (auto& e : g_trackedSamplers)
-    {
-        if (e.cpuHandle.ptr == handle.ptr)
-        {
-            e.dev = dev;
-            e.origDesc = origDesc;
-            return;
-        }
-    }
-    g_trackedSamplers.push_back(TrackedSampler { dev, origDesc, handle });
-}
-
-void STDMETHODCALLTYPE hkCreateSampler(ID3D12Device* dev, const D3D12_SAMPLER_DESC* pDesc,
-                                       D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
-{
-    if (pDesc != nullptr && dev != nullptr && IsSceneTextureSampler(*pDesc))
-    {
-        D3D12_SAMPLER_DESC biased = *pDesc;
-        {
-            std::lock_guard lock(g_samplerMutex);
-            TrackSamplerHandleLocked(dev, *pDesc, destDescriptor);
-            const float curBias = g_appliedMipBias.load(std::memory_order_relaxed);
-            if (std::fabs(curBias) >= 0.001f)
-                biased.MipLODBias = std::clamp(pDesc->MipLODBias + curBias, -16.0f, 15.99f);
-        }
-        o_CreateSampler(dev, &biased, destDescriptor);
-        return;
-    }
-    o_CreateSampler(dev, pDesc, destDescriptor);
-}
-
-void TrackCopiedSamplerLocked(ID3D12Device* dev, SIZE_T srcPtr, SIZE_T dstPtr)
-{
-    for (size_t i = 0; i < g_trackedSamplers.size(); ++i)
-    {
-        if (g_trackedSamplers[i].cpuHandle.ptr == srcPtr)
-        {
-            const D3D12_SAMPLER_DESC orig = g_trackedSamplers[i].origDesc;
-            TrackSamplerHandleLocked(dev, orig, D3D12_CPU_DESCRIPTOR_HANDLE { dstPtr });
-            return;
-        }
-    }
-}
-
-void STDMETHODCALLTYPE hkCopyDescriptorsSimple(ID3D12Device* dev, UINT numDescriptors,
-                                               D3D12_CPU_DESCRIPTOR_HANDLE destDescriptorRangeStart,
-                                               D3D12_CPU_DESCRIPTOR_HANDLE srcDescriptorRangeStart,
-                                               D3D12_DESCRIPTOR_HEAP_TYPE descriptorHeapsType)
-{
-    o_CopyDescriptorsSimple(dev, numDescriptors, destDescriptorRangeStart, srcDescriptorRangeStart,
-                            descriptorHeapsType);
-    if (descriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && dev != nullptr && numDescriptors > 0)
-    {
-        const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-        std::lock_guard lock(g_samplerMutex);
-        for (UINT i = 0; i < numDescriptors; ++i)
-        {
-            TrackCopiedSamplerLocked(dev, srcDescriptorRangeStart.ptr + static_cast<SIZE_T>(i) * inc,
-                                     destDescriptorRangeStart.ptr + static_cast<SIZE_T>(i) * inc);
-        }
-    }
-}
-
-void STDMETHODCALLTYPE hkCopyDescriptors(ID3D12Device* dev, UINT numDestDescriptorRanges,
-                                         const D3D12_CPU_DESCRIPTOR_HANDLE* pDestDescriptorRangeStarts,
-                                         const UINT* pDestDescriptorRangeSizes, UINT numSrcDescriptorRanges,
-                                         const D3D12_CPU_DESCRIPTOR_HANDLE* pSrcDescriptorRangeStarts,
-                                         const UINT* pSrcDescriptorRangeSizes,
-                                         D3D12_DESCRIPTOR_HEAP_TYPE descriptorHeapsType)
-{
-    o_CopyDescriptors(dev, numDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
-                      numSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, descriptorHeapsType);
-    if (descriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && dev != nullptr &&
-        pDestDescriptorRangeStarts != nullptr && pSrcDescriptorRangeStarts != nullptr && numDestDescriptorRanges > 0 &&
-        numSrcDescriptorRanges > 0)
-    {
-        const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-        std::lock_guard lock(g_samplerMutex);
-        UINT dr = 0, di = 0, sr = 0, si = 0;
-        while (dr < numDestDescriptorRanges && sr < numSrcDescriptorRanges)
-        {
-            const UINT dCount = (pDestDescriptorRangeSizes != nullptr) ? pDestDescriptorRangeSizes[dr] : 1u;
-            const UINT sCount = (pSrcDescriptorRangeSizes != nullptr) ? pSrcDescriptorRangeSizes[sr] : 1u;
-            if (di >= dCount)
-            {
-                ++dr;
-                di = 0;
-                continue;
-            }
-            if (si >= sCount)
-            {
-                ++sr;
-                si = 0;
-                continue;
-            }
-            TrackCopiedSamplerLocked(dev, pSrcDescriptorRangeStarts[sr].ptr + static_cast<SIZE_T>(si) * inc,
-                                     pDestDescriptorRangeStarts[dr].ptr + static_cast<SIZE_T>(di) * inc);
-            ++di;
-            ++si;
-        }
-    }
-}
 
 std::atomic<bool> g_deviceHooked { false };
 std::atomic<bool> g_cmdListHooked { false };
@@ -1027,9 +864,7 @@ void __fastcall Hook_UpscalePass(uintptr_t renderOutput, uintptr_t renderCtx, ui
         Dmc5FrameEntry entry {};
         if (TryCaptureFrameSafe(renderOutput, pingPongIdx, entry))
         {
-            const float desiredBias = std::log2(static_cast<float>(entry.snap.renderWidth) /
-                                                static_cast<float>(entry.snap.displayWidth));
-            UpdateSceneMipBias(desiredBias);
+            bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
 
             g_lastUpscaleFrame.store(g_taaFrame.load(std::memory_order_relaxed), std::memory_order_release);
             g_upscalerActive.store(true, std::memory_order_release);
@@ -1040,7 +875,7 @@ void __fastcall Hook_UpscalePass(uintptr_t renderOutput, uintptr_t renderCtx, ui
         }
         else if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
         {
-            UpdateSceneMipBias(0.0f);
+            bridge::mip_bias::Reset();
         }
     }
     g_origUpscalePass(renderOutput, renderCtx, earlyFlag, pingPongIdx);
@@ -1053,7 +888,7 @@ void __fastcall Hook_TaaPass(uintptr_t toneMapImpl, uintptr_t renderCtx, uint32_
     if (frame > lastUp + 2)
     {
         if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
-            UpdateSceneMipBias(0.0f);
+            bridge::mip_bias::Reset();
     }
 
     if (g_upscalerActive.load(std::memory_order_acquire) && !g_optiScalerFailed.load(std::memory_order_acquire) &&
@@ -1582,7 +1417,7 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT ver
                     if (ok && !runNativeToneMap)
                         return;
                     g_optiScalerFailed.store(true, std::memory_order_release);
-                    UpdateSceneMipBias(0.0f);
+                    bridge::mip_bias::Reset();
                 }
             }
         }
@@ -1733,9 +1568,6 @@ void EnsureDeviceHooked(ID3D12Device* dev)
 
     auto** vtbl = *reinterpret_cast<void***>(dev);
     o_CreateCommandList = reinterpret_cast<CreateCommandListFn>(vtbl[12]);
-    o_CreateSampler = reinterpret_cast<CreateSamplerFn>(vtbl[22]);
-    o_CopyDescriptors = reinterpret_cast<CopyDescriptorsFn>(vtbl[23]);
-    o_CopyDescriptorsSimple = reinterpret_cast<CopyDescriptorsSimpleFn>(vtbl[24]);
 
     ComPtr<ID3D12Device2> dev2;
     if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2)
@@ -1747,13 +1579,13 @@ void EnsureDeviceHooked(ID3D12Device* dev)
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(reinterpret_cast<PVOID*>(&o_CreateCommandList), hkCreateCommandList);
-    DetourAttach(reinterpret_cast<PVOID*>(&o_CreateSampler), hkCreateSampler);
-    DetourAttach(reinterpret_cast<PVOID*>(&o_CopyDescriptors), hkCopyDescriptors);
-    DetourAttach(reinterpret_cast<PVOID*>(&o_CopyDescriptorsSimple), hkCopyDescriptorsSimple);
     if (o_CreatePipelineState != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&o_CreatePipelineState), hkCreatePipelineState);
     if (DetourTransactionCommit() == NO_ERROR)
+    {
         BRIDGE_LOG_INFO("Hooked DMC5 ID3D12Device/Device2 vtable");
+        bridge::mip_bias::HookDevice(dev);
+    }
     else
         g_deviceHooked.store(false, std::memory_order_release);
 }

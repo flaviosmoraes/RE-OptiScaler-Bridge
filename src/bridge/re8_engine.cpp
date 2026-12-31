@@ -3,6 +3,7 @@
 #include "frame_snapshot.h"
 #include "fsr2_client.h"
 #include "log.h"
+#include "mip_bias.h"
 #include "mv_convert.h"
 
 #include <d3d12.h>
@@ -379,6 +380,7 @@ void Hook_ExecuteFsr1Rcas(uintptr_t renderOutput, uintptr_t renderCtx, void* inp
         Re8FrameEntry entry {};
         if (TryCaptureFrameSafe(renderOutput, g_pendingEasu.colorSrv, outputUav, entry))
         {
+            bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
             g_lastFsrFrame.store(g_taaFrame.load(std::memory_order_relaxed), std::memory_order_release);
             g_upscalerActive.store(true, std::memory_order_release);
             std::lock_guard lock(g_queueMutex);
@@ -397,7 +399,10 @@ uint32_t* __fastcall Hook_TaaPass(uintptr_t toneMapImpl, uint32_t* outFence, uin
     const uint64_t frame = g_taaFrame.fetch_add(1, std::memory_order_relaxed) + 1;
     const uint64_t lastFsr = g_lastFsrFrame.load(std::memory_order_acquire);
     if (frame > lastFsr + 2)
-        g_upscalerActive.store(false, std::memory_order_release);
+    {
+        if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+            bridge::mip_bias::Reset();
+    }
 
     if (toneMapImpl != 0 && *reinterpret_cast<const uint8_t*>(toneMapImpl + 0x22b) != 0)
         g_pendingReset.store(true, std::memory_order_release);
@@ -668,7 +673,10 @@ void EnsureDeviceHooked(ID3D12Device* dev)
     DetourAttach(reinterpret_cast<PVOID*>(&o_CreateComputePSO), hkCreateComputePSO);
     DetourAttach(reinterpret_cast<PVOID*>(&o_CreateCommandList), hkCreateCommandList);
     if (DetourTransactionCommit() == NO_ERROR)
+    {
         BRIDGE_LOG_INFO("Hooked RE8 ID3D12Device vtable");
+        bridge::mip_bias::HookDevice(dev);
+    }
     else
         g_deviceHooked.store(false, std::memory_order_release);
 }
