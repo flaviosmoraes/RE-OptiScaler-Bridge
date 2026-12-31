@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -69,7 +70,8 @@ constexpr KnownShader kRe8Shaders[] = {
       { 0x5a, 0x5b, 0x79, 0x34, 0x5f, 0x13, 0x77, 0xc6, 0x65, 0x51, 0x4e, 0x3b, 0x84, 0xa3, 0x80, 0x17 } },
 };
 
-constexpr GUID kRe8PassTag { 0x71b32f21, 0x5c1a, 0x49c2, { 0xb3, 0x85, 0x4e, 0x23, 0x82, 0xf9, 0x66, 0x21 } };
+std::atomic<ID3D12PipelineState*> g_easuPso { nullptr };
+std::atomic<ID3D12PipelineState*> g_rcasPso { nullptr };
 
 std::atomic<bool> g_hooksActive { false };
 std::atomic<bool> g_upscalerActive { false };
@@ -96,7 +98,33 @@ struct CmdListState
 };
 
 std::shared_mutex g_cmdMutex;
-std::unordered_map<ID3D12GraphicsCommandList*, CmdListState> g_cmdStates;
+std::unordered_map<ID3D12GraphicsCommandList*, std::unique_ptr<CmdListState>> g_cmdStates;
+
+CmdListState* GetCmdStateFast(ID3D12GraphicsCommandList* list)
+{
+    static thread_local ID3D12GraphicsCommandList* cachedList = nullptr;
+    static thread_local CmdListState* cachedState = nullptr;
+    if (cachedList == list && cachedState != nullptr)
+        return cachedState;
+
+    {
+        std::shared_lock lock(g_cmdMutex);
+        if (const auto it = g_cmdStates.find(list); it != g_cmdStates.end())
+        {
+            cachedList = list;
+            cachedState = it->second.get();
+            return cachedState;
+        }
+    }
+
+    std::unique_lock lock(g_cmdMutex);
+    auto& ptr = g_cmdStates[list];
+    if (!ptr)
+        ptr = std::make_unique<CmdListState>();
+    cachedList = list;
+    cachedState = ptr.get();
+    return cachedState;
+}
 
 // Engine hook typedefs
 using ExecuteFsr1EasuFn = void(__fastcall*)(uintptr_t renderOutput, uintptr_t renderCtx, void* inputSrv,
@@ -248,21 +276,16 @@ bool TryCaptureFrameSafe(uintptr_t renderOutput, void* colorSrv, void* outputUav
         if (*reinterpret_cast<const int32_t*>(renderOutput + 0x1500) == 0)
             return false;
 
-        const float rectA_w = *reinterpret_cast<const float*>(renderOutput + 0x1440) -
-                              *reinterpret_cast<const float*>(renderOutput + 0x1438);
-        const float rectA_h = *reinterpret_cast<const float*>(renderOutput + 0x1444) -
-                              *reinterpret_cast<const float*>(renderOutput + 0x143c);
-        const float rectB_w = *reinterpret_cast<const float*>(renderOutput + 0x1450) -
-                              *reinterpret_cast<const float*>(renderOutput + 0x1448);
-        const float rectB_h = *reinterpret_cast<const float*>(renderOutput + 0x1454) -
-                              *reinterpret_cast<const float*>(renderOutput + 0x144c);
-        if (!(rectA_w > 0.0f && rectA_h > 0.0f && rectB_w > 0.0f && rectB_h > 0.0f))
+        const float rw = *reinterpret_cast<const float*>(renderOutput + 0x1440) -
+                         *reinterpret_cast<const float*>(renderOutput + 0x1438);
+        const float rh = *reinterpret_cast<const float*>(renderOutput + 0x1444) -
+                         *reinterpret_cast<const float*>(renderOutput + 0x143c);
+        const float dw = *reinterpret_cast<const float*>(renderOutput + 0x1450) -
+                         *reinterpret_cast<const float*>(renderOutput + 0x1448);
+        const float dh = *reinterpret_cast<const float*>(renderOutput + 0x1454) -
+                         *reinterpret_cast<const float*>(renderOutput + 0x144c);
+        if (!(rw > 0.0f && rh > 0.0f && dw > 0.0f && dh > 0.0f))
             return false;
-
-        const float rw = std::min(rectA_w, rectB_w);
-        const float rh = std::min(rectA_h, rectB_h);
-        const float dw = std::max(rectA_w, rectB_w);
-        const float dh = std::max(rectA_h, rectB_h);
 
         void* velocitySrv = *reinterpret_cast<void* const*>(renderOutput + 0x430);
         void* depthSrv = *reinterpret_cast<void* const*>(renderOutput + 0x488);
@@ -276,11 +299,10 @@ bool TryCaptureFrameSafe(uintptr_t renderOutput, void* colorSrv, void* outputUav
             static std::atomic_flag loggedFail {};
             if (!loggedFail.test_and_set())
             {
-                BRIDGE_LOG_WARN("RE8 TryCaptureFrameSafe failed: fsr=%d rectA=%.0fx%.0f rectB=%.0fx%.0f "
+                BRIDGE_LOG_WARN("RE8 TryCaptureFrameSafe failed: fsr=%d render=%.0fx%.0f display=%.0fx%.0f "
                                 "views=(c=%p o=%p d=%p v=%p) res=(c=%p o=%p d=%p v=%p)",
-                                *reinterpret_cast<const int32_t*>(renderOutput + 0x1500), rectA_w, rectA_h, rectB_w,
-                                rectB_h, colorSrv, outputUav, depthSrv, velocitySrv, colorRes, outputRes, depthRes,
-                                velocityRes);
+                                *reinterpret_cast<const int32_t*>(renderOutput + 0x1500), rw, rh, dw, dh, colorSrv,
+                                outputUav, depthSrv, velocitySrv, colorRes, outputRes, depthRes, velocityRes);
             }
             return false;
         }
@@ -401,15 +423,17 @@ float __fastcall Hook_GetJitterScale(uintptr_t toneMapComponent)
 }
 
 // ---------------------------------------------------------------------------
-// Minimal D3D12 hooks for RE8 FSR 1.0 EASU/RCAS interception
+// Minimal zero-overhead D3D12 hooks for RE8 FSR 1.0 EASU/RCAS interception
 // ---------------------------------------------------------------------------
-Re8Pass GetRe8Pass(ID3D12PipelineState* pso)
+inline Re8Pass GetRe8PassFast(ID3D12PipelineState* pso)
 {
     if (pso == nullptr)
         return Re8Pass::None;
-    Re8Pass pass = Re8Pass::None;
-    UINT sz = sizeof(pass);
-    return SUCCEEDED(pso->GetPrivateData(kRe8PassTag, &sz, &pass)) ? pass : Re8Pass::None;
+    if (pso == g_rcasPso.load(std::memory_order_relaxed))
+        return Re8Pass::Rcas;
+    if (pso == g_easuPso.load(std::memory_order_relaxed))
+        return Re8Pass::Easu;
+    return Re8Pass::None;
 }
 
 void TagRe8Pso(const D3D12_SHADER_BYTECODE& cs, REFIID riid, void** ppPipelineState)
@@ -431,9 +455,14 @@ void TagRe8Pso(const D3D12_SHADER_BYTECODE& cs, REFIID riid, void** ppPipelineSt
                 pso = static_cast<ID3D12PipelineState*>(*ppPipelineState);
             else
                 static_cast<IUnknown*>(*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&pso));
-            if (pso && SUCCEEDED(pso->SetPrivateData(kRe8PassTag, sizeof(s.pass), &s.pass)))
+            if (pso)
             {
-                BRIDGE_LOG_INFO("Recognized RE8 %s compute pipeline (%zu bytes)", s.name, s.bytecodeLength);
+                if (s.pass == Re8Pass::Easu)
+                    g_easuPso.store(pso.Get(), std::memory_order_release);
+                else if (s.pass == Re8Pass::Rcas)
+                    g_rcasPso.store(pso.Get(), std::memory_order_release);
+                BRIDGE_LOG_INFO("Recognized RE8 %s compute pipeline (%zu bytes, pso=%p)", s.name, s.bytecodeLength,
+                                pso.Get());
             }
             return;
         }
@@ -443,10 +472,7 @@ void TagRe8Pso(const D3D12_SHADER_BYTECODE& cs, REFIID riid, void** ppPipelineSt
 void STDMETHODCALLTYPE hkSetPipelineState(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso)
 {
     if (!g_inBridgeEval && list != nullptr)
-    {
-        std::unique_lock lock(g_cmdMutex);
-        g_cmdStates[list].pso = pso;
-    }
+        GetCmdStateFast(list)->pso = pso;
     o_SetPipelineState(list, pso);
 }
 
@@ -455,11 +481,10 @@ void STDMETHODCALLTYPE hkSetDescriptorHeaps(ID3D12GraphicsCommandList* list, UIN
 {
     if (!g_inBridgeEval && list != nullptr)
     {
-        std::unique_lock lock(g_cmdMutex);
-        auto& st = g_cmdStates[list];
-        st.heapCount = std::min<UINT>(count, 2);
-        for (UINT i = 0; i < st.heapCount; ++i)
-            st.heaps[i] = (heaps != nullptr) ? heaps[i] : nullptr;
+        auto* st = GetCmdStateFast(list);
+        st->heapCount = std::min<UINT>(count, 2);
+        for (UINT i = 0; i < st->heapCount; ++i)
+            st->heaps[i] = (heaps != nullptr) ? heaps[i] : nullptr;
     }
     o_SetDescriptorHeaps(list, count, heaps);
 }
@@ -467,10 +492,7 @@ void STDMETHODCALLTYPE hkSetDescriptorHeaps(ID3D12GraphicsCommandList* list, UIN
 void STDMETHODCALLTYPE hkSetComputeRootSignature(ID3D12GraphicsCommandList* list, ID3D12RootSignature* rootSig)
 {
     if (!g_inBridgeEval && list != nullptr)
-    {
-        std::unique_lock lock(g_cmdMutex);
-        g_cmdStates[list].computeRootSig = rootSig;
-    }
+        GetCmdStateFast(list)->computeRootSig = rootSig;
     o_SetComputeRootSignature(list, rootSig);
 }
 
@@ -480,11 +502,10 @@ HRESULT STDMETHODCALLTYPE hkReset(ID3D12GraphicsCommandList* list, ID3D12Command
     const HRESULT hr = o_Reset(list, alloc, initPso);
     if (SUCCEEDED(hr) && list != nullptr)
     {
-        std::unique_lock lock(g_cmdMutex);
-        auto& st = g_cmdStates[list];
-        st.pso = initPso;
-        st.computeRootSig = nullptr;
-        st.heapCount = 0;
+        auto* st = GetCmdStateFast(list);
+        st->pso = initPso;
+        st->computeRootSig = nullptr;
+        st->heapCount = 0;
     }
     return hr;
 }
@@ -493,20 +514,14 @@ void STDMETHODCALLTYPE hkDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT 
 {
     if (!g_inBridgeEval && list != nullptr)
     {
-        CmdListState state {};
-        {
-            std::shared_lock lock(g_cmdMutex);
-            if (const auto it = g_cmdStates.find(list); it != g_cmdStates.end())
-                state = it->second;
-        }
-
-        const Re8Pass pass = GetRe8Pass(state.pso);
+        const CmdListState* state = GetCmdStateFast(list);
+        const Re8Pass pass = GetRe8PassFast(state->pso);
         if (pass == Re8Pass::Easu)
         {
             if (g_sawRcas.load(std::memory_order_acquire) && g_upscalerActive.load(std::memory_order_acquire) &&
                 !g_optiScalerFailed.load(std::memory_order_acquire))
             {
-                // Skip native FSR 1.0 EASU; OptiScaler will run at RCAS directly into Res 9187.
+                // Skip native FSR 1.0 EASU; OptiScaler will run at RCAS directly into the Linear HDR output.
                 return;
             }
         }
@@ -568,12 +583,12 @@ void STDMETHODCALLTYPE hkDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT 
                     }
 
                     const bool ok = bridge::fsr2::Dispatch(device.Get(), list, entry.snap);
-                    if (state.heapCount > 0)
-                        o_SetDescriptorHeaps(list, state.heapCount, state.heaps.data());
-                    if (state.computeRootSig != nullptr && o_SetComputeRootSignature != nullptr)
-                        o_SetComputeRootSignature(list, state.computeRootSig);
-                    if (state.pso != nullptr && o_SetPipelineState != nullptr)
-                        o_SetPipelineState(list, state.pso);
+                    if (state->heapCount > 0)
+                        o_SetDescriptorHeaps(list, state->heapCount, state->heaps.data());
+                    if (state->computeRootSig != nullptr && o_SetComputeRootSignature != nullptr)
+                        o_SetComputeRootSignature(list, state->computeRootSig);
+                    if (state->pso != nullptr && o_SetPipelineState != nullptr)
+                        o_SetPipelineState(list, state->pso);
 
                     g_inBridgeEval = false;
 
