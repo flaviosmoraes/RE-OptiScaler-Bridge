@@ -1,6 +1,6 @@
 # Resident Evil 2 & Resident Evil 3 Remake — Engine Internals Reference
 
-Technical reference for updating or maintaining the shared `re_dx12` bridge (`src/bridge/re_dx12_engine.cpp`) if a future RE2 / RE3 Remake patch changes binary offsets, or when porting to another RE Engine DX12 title (e.g., RE7 / RE Village).
+Technical reference for updating or maintaining the shared `re_dx12` bridge (`src/bridge/re_dx12_engine.cpp`) if a future RE2 / RE3 Remake patch changes binary offsets, or when porting to another RE Engine DX12 Next-Gen title (e.g., RE7 DX12).
 
 - **Target binaries:** `re2.exe` & `re3.exe` (Steam DirectX 12 Next-Gen builds, x64)
 - **Default ImageBase:** `0x140000000`
