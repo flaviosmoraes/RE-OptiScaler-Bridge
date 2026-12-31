@@ -150,6 +150,23 @@ set_target_properties(re8_fsr2_bridge PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
+# 2f. dmc5_fsr2_bridge.dll — Devil May Cry 5 (DX12) bridge
+# ---------------------------------------------------------------------------
+add_library(dmc5_fsr2_bridge SHARED
+    src/bridge/log.cpp
+    src/bridge/mv_convert.cpp
+    src/bridge/dmc5_engine.cpp
+    src/bridge/fsr2_client.cpp
+    src/bridge/dmc5_dllmain.cpp
+)
+target_include_directories(dmc5_fsr2_bridge PRIVATE include src/bridge)
+target_link_libraries(dmc5_fsr2_bridge PRIVATE detours d3d12 dxgi)
+target_compile_options(dmc5_fsr2_bridge PRIVATE /W4 /EHa)
+set_target_properties(dmc5_fsr2_bridge PROPERTIES
+    OUTPUT_NAME "dmc5_fsr2_bridge"
+)
+
+# ---------------------------------------------------------------------------
 # 3. version.dll — Optional standalone loader (when REFramework is not used)
 # ---------------------------------------------------------------------------
 add_library(version_loader SHARED

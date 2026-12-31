@@ -69,6 +69,8 @@ DWORD WINAPI LoadBridgeThread(LPVOID moduleParam)
         bridgeDll = L"re7_fsr2_bridge.dll";
     else if (_wcsicmp(exeName.c_str(), L"re8.exe") == 0)
         bridgeDll = L"re8_fsr2_bridge.dll";
+    else if (_wcsicmp(exeName.c_str(), L"DevilMayCry5.exe") == 0)
+        bridgeDll = L"dmc5_fsr2_bridge.dll";
     const std::wstring bridgePath = dir + bridgeDll;
     LoadLibraryW(bridgePath.c_str());
     return 0;
