@@ -79,6 +79,7 @@ add_library(re2_fsr2_bridge SHARED
     src/bridge/log.cpp
     src/bridge/re4_engine.cpp
     src/bridge/mv_convert.cpp
+    src/bridge/mip_bias.cpp
     src/bridge/re_dx12_engine.cpp
     src/bridge/fsr2_client.cpp
     src/bridge/d3d12_bridge.cpp
@@ -99,6 +100,7 @@ add_library(re3_fsr2_bridge SHARED
     src/bridge/log.cpp
     src/bridge/re4_engine.cpp
     src/bridge/mv_convert.cpp
+    src/bridge/mip_bias.cpp
     src/bridge/re_dx12_engine.cpp
     src/bridge/fsr2_client.cpp
     src/bridge/d3d12_bridge.cpp
@@ -119,6 +121,7 @@ add_library(re7_fsr2_bridge SHARED
     src/bridge/log.cpp
     src/bridge/re4_engine.cpp
     src/bridge/mv_convert.cpp
+    src/bridge/mip_bias.cpp
     src/bridge/re_dx12_engine.cpp
     src/bridge/fsr2_client.cpp
     src/bridge/d3d12_bridge.cpp
@@ -138,6 +141,7 @@ set_target_properties(re7_fsr2_bridge PROPERTIES
 add_library(re8_fsr2_bridge SHARED
     src/bridge/log.cpp
     src/bridge/mv_convert.cpp
+    src/bridge/mip_bias.cpp
     src/bridge/re8_engine.cpp
     src/bridge/fsr2_client.cpp
     src/bridge/re8_dllmain.cpp
@@ -155,6 +159,7 @@ set_target_properties(re8_fsr2_bridge PROPERTIES
 add_library(dmc5_fsr2_bridge SHARED
     src/bridge/log.cpp
     src/bridge/mv_convert.cpp
+    src/bridge/mip_bias.cpp
     src/bridge/dmc5_engine.cpp
     src/bridge/fsr2_client.cpp
     src/bridge/dmc5_dllmain.cpp
