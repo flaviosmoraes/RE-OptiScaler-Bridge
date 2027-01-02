@@ -97,6 +97,7 @@ using SetDlssModeFn = void(__fastcall*)(uintptr_t renderOutput, uint8_t isUseDls
 using ExecuteDlssPassFn = void(__fastcall*)(uintptr_t renderOutput, uintptr_t renderCtx);
 using BindComputePipelineFn = uint8_t(__fastcall*)(uintptr_t device, uintptr_t stateCache, void* cmdList,
                                                    uintptr_t shaderObj);
+using GetFsrScreenRatioFn = float(__fastcall*)(uint32_t quality);
 
 UpscalePassFn g_originalUpscalePass = nullptr;
 QueueDlssCmdFn g_queueDlssCmd = nullptr;
@@ -106,6 +107,15 @@ GetJitterScaleFn g_originalGetJitterScale = nullptr;
 SetDlssModeFn g_originalSetDlssMode = nullptr;
 ExecuteDlssPassFn g_originalExecuteDlssPass = nullptr;
 BindComputePipelineFn g_originalBindComputePipeline = nullptr;
+GetFsrScreenRatioFn g_originalGetFsrScreenRatio = nullptr;
+
+float __fastcall Hook_GetFsrScreenRatio(uint32_t quality)
+{
+    // Leaf-function-safe lookup (preserves R8..R11 across LTCG callers).
+    if (quality >= 1 && quality <= 4)
+        return bridge::fsr2::GetCachedQualityScale(quality);
+    return 1.0f;
+}
 
 thread_local bool g_dirtyComputeState = false;
 
@@ -473,6 +483,7 @@ void __fastcall Hook_ExecuteDlssPass(uintptr_t renderOutput, uintptr_t renderCtx
 
 uint8_t __fastcall Hook_UpscalePass(uintptr_t param1, uintptr_t renderCtx, uint8_t earlyFlag, uint32_t pingPongIdx)
 {
+    bridge::fsr2::RefreshQualityScaleCache();
     // When pre-ToneMapping DLSS path is active (0x468=1, 0x469=1), the engine's post-tonemap
     // branch copies the display-res post-processed buffer to param1+0x140 — but hardcodes
     // slot 0 (0x298) instead of (pingPongIdx & 1). Temporarily route slot 0 to the active
@@ -644,6 +655,17 @@ bool InstallEngineHooks(const GameProfile& profile)
     void* bindComputeTarget =
         ScanExecSectionUnique(kBindComputeAob.data(), kBindComputeAob.size(), "BindComputePipeline");
 
+    // 8. via::render::FFX::getFSRScreenRatio (69 bytes, shared by RE2/RE3/RE7)
+    constexpr std::array<int, 69> kFsrScreenRatioAob {
+        0x85, 0xC9, 0x74, 0x38, 0x83, 0xE9, 0x01, 0x74, 0x2A, 0x83, 0xE9, 0x01, 0x74, 0x1C, 0x83, 0xE9,
+        0x01, 0x74, 0x0E, 0x83, 0xF9, 0x01, 0x75, 0x24, 0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,
+        0xC3, 0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3, 0xF3, 0x0F, 0x10, 0x05, -1,   -1,
+        -1,   -1,   0xC3, 0xF3, 0x0F, 0x10, 0x05, -1,   -1,   -1,   -1,   0xC3, 0xF3, 0x0F, 0x10, 0x05,
+        -1,   -1,   -1,   -1,   0xC3,
+    };
+    void* fsrRatioTarget =
+        ScanExecSectionUnique(kFsrScreenRatioAob.data(), kFsrScreenRatioAob.size(), "GetFsrScreenRatio");
+
     if (upscaleTarget == nullptr || queueDlssTarget == nullptr)
     {
         BRIDGE_LOG_ERROR("Failed to locate %s hooks (upscale=%p, queueDlss=%p)", GameTag(), upscaleTarget,
@@ -663,6 +685,7 @@ bool InstallEngineHooks(const GameProfile& profile)
     g_originalSetDlssMode = reinterpret_cast<SetDlssModeFn>(setDlssModeTarget);
     g_originalExecuteDlssPass = reinterpret_cast<ExecuteDlssPassFn>(execDlssPassTarget);
     g_originalBindComputePipeline = reinterpret_cast<BindComputePipelineFn>(bindComputeTarget);
+    g_originalGetFsrScreenRatio = reinterpret_cast<GetFsrScreenRatioFn>(fsrRatioTarget);
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
@@ -680,6 +703,8 @@ bool InstallEngineHooks(const GameProfile& profile)
     }
     if (g_originalBindComputePipeline != nullptr)
         DetourAttach(reinterpret_cast<PVOID*>(&g_originalBindComputePipeline), Hook_BindComputePipeline);
+    if (g_originalGetFsrScreenRatio != nullptr)
+        DetourAttach(reinterpret_cast<PVOID*>(&g_originalGetFsrScreenRatio), Hook_GetFsrScreenRatio);
     if (const auto err = DetourTransactionCommit(); err != NO_ERROR)
     {
         g_originalUpscalePass = nullptr;
@@ -689,6 +714,7 @@ bool InstallEngineHooks(const GameProfile& profile)
         g_originalSetDlssMode = nullptr;
         g_originalExecuteDlssPass = nullptr;
         g_originalBindComputePipeline = nullptr;
+        g_originalGetFsrScreenRatio = nullptr;
         BRIDGE_LOG_ERROR("DetourTransactionCommit failed for %s hooks: %ld", GameTag(), err);
         return false;
     }
